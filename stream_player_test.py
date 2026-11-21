@@ -790,14 +790,66 @@ def _ffmpeg_speed(prog: dict) -> float | None:
     except ValueError:
         return None
 
-def _fetch_text(url: str, timeout: float = 8.0) -> str:
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+# Some CDNs (ok.ru / vk.com, several broadcaster backends) sign the playlist
+# for the exact browser that requested it and answer HTTP 400 to anything else.
+# A plain "Mozilla/5.0" is not enough there, so the default looks like a real
+# browser; the extension overrides it with navigator.userAgent when it has one.
+_DEFAULT_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) '
+               'Gecko/20100101 Firefox/145.0')
+
+def _hdr(headers, name: str):
+    """Case-insensitive lookup in a header dict."""
+    if not headers:
+        return None
+    want = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == want and v:
+            return str(v)
+    return None
+
+def _clean_headers(raw) -> dict:
+    """Only plain string→string pairs, no CR/LF injection into ffmpeg argv."""
+    out = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            k, v = str(k), str(v)
+            if not k or len(k) > 64 or len(v) > 1024:
+                continue
+            if any(c in k + v for c in '\r\n\x00'):
+                continue
+            out[k] = v
+    return out
+
+def _player_headers_args(player: str, headers) -> list:
+    """Player argv that makes it send the page's User-Agent / Referer.
+
+    VLC 3.x ignores the *global* --http-user-agent (verified on 3.0.24) but
+    honours the per-item input option, which must follow the MRL. ok.ru and
+    vk.com sign an HLS playlist for the exact browser (srcAg=GECKO in the URL)
+    and answer HTTP 400 to VLC's own "VLC/3.0.24 LibVLC/3.0.24" UA, so without
+    these the player just says "unable to open the MRL". Cookies and other
+    headers cannot be injected into VLC 3.x, but UA + Referer cover it."""
+    if 'vlc.exe' not in (player or '').lower():
+        return []
+    ua  = _hdr(headers, 'user-agent')
+    ref = _hdr(headers, 'referer') or _hdr(headers, 'referrer')
+    out = []
+    if ua:
+        out.append(f':http-user-agent={ua}')
+    if ref:
+        out.append(f':http-referrer={ref}')
+    return out
+
+def _fetch_text(url: str, timeout: float = 8.0, headers=None) -> str:
+    hdrs = {'User-Agent': _DEFAULT_UA}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
 
-def _resolve_hls_media(url: str, _depth: int = 0) -> tuple:
-    """(media_playlist_url, text) — follows a master playlist to its first variant."""
-    text = _fetch_text(url)
+def _resolve_hls_media(url: str, headers=None, _depth: int = 0) -> tuple:
+    """(media_playlist_url, text) - follows a master playlist to its first variant."""
+    text = _fetch_text(url, headers=headers)
     lines = [ln.strip() for ln in text.splitlines()]
     if _depth < 2 and any(ln.startswith('#EXT-X-STREAM-INF') for ln in lines):
         for i, ln in enumerate(lines):
@@ -805,7 +857,8 @@ def _resolve_hls_media(url: str, _depth: int = 0) -> tuple:
                 continue
             for nxt in lines[i + 1:]:
                 if nxt and not nxt.startswith('#'):
-                    return _resolve_hls_media(urllib.parse.urljoin(url, nxt), _depth + 1)
+                    return _resolve_hls_media(urllib.parse.urljoin(url, nxt),
+                                              headers, _depth + 1)
             break
     return url, text
 
@@ -863,7 +916,7 @@ def _parse_media_playlist(text: str, base_url: str) -> dict:
 
 def _probe_hls_duration(job: dict, url: str):
     try:
-        media_url, text = _resolve_hls_media(url)
+        media_url, text = _resolve_hls_media(url, job.get('headers'))
         info = _parse_media_playlist(text, media_url)
         job['duration'] = info['duration'] or None
         job['live']     = info['live']
@@ -947,9 +1000,18 @@ def _probe_media_duration(job: dict, url: str, ffmpeg_path: str):
     if not probe:
         return
     try:
+        probe_cmd = [probe, '-v', 'error']
+        hdrs = job.get('headers') or {}
+        ua   = _hdr(hdrs, 'user-agent')
+        ref  = _hdr(hdrs, 'referer') or _hdr(hdrs, 'referrer')
+        if ua:
+            probe_cmd += ['-user_agent', ua]
+        if ref:
+            probe_cmd += ['-headers', f'Referer: {ref}\r\n']
+        probe_cmd += ['-show_entries', 'format=duration',
+                      '-of', 'default=nw=1:nk=1', url]
         res = subprocess.run(
-            [probe, '-v', 'error', '-show_entries', 'format=duration',
-             '-of', 'default=nw=1:nk=1', url],
+            probe_cmd,
             capture_output=True, text=True, timeout=30,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
@@ -993,7 +1055,8 @@ def _playlist_for_server(text: str, base_url: str, names: list) -> str:
 
 def _download_hls_segment(seg: dict, f, job: dict) -> int:
     """Stream one segment into an open binary file or BytesIO."""
-    headers = {'User-Agent': 'Mozilla/5.0'}
+    headers = dict(job.get('headers') or {})
+    headers.setdefault('User-Agent', _DEFAULT_UA)
     rng = seg.get('range')
     if rng:
         off, length = rng
@@ -1328,7 +1391,7 @@ def _start_streaming_input(playlist_url: str, job: dict):
 
     Returns (server, store) or (None, None) when this playlist cannot be
     streamed that way (live, I-frame-only, non-http segments, too long)."""
-    media_url, text = _resolve_hls_media(playlist_url)
+    media_url, text = _resolve_hls_media(playlist_url, job.get('headers'))
     info = _parse_media_playlist(text, media_url)
     segs = info['segments']
     job['duration'] = info['duration'] or None
@@ -1645,10 +1708,20 @@ def _start_ffmpeg_remux(job: dict, input_url: str, ffmpeg_path: str):
     part = out + '.part'
     job['output_path'] = out
     job['part_path']   = part
-    cmd = [
-        ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-nostats',
+    hdrs = job.get('headers') or {}
+    ua   = _hdr(hdrs, 'user-agent') or _DEFAULT_UA
+    pre  = [
+        '-hide_banner', '-loglevel', 'error', '-nostats',
         '-protocol_whitelist', 'file,crypto,data,http,https,tcp,tls',
-        '-user_agent', 'Mozilla/5.0',
+        '-user_agent', ua,
+    ]
+    # Referer/Cookie/Origin… go through -headers; UA has its own option.
+    extra = ''.join(f'{k}: {v}\r\n' for k, v in hdrs.items()
+                    if k.lower() != 'user-agent')
+    if extra:
+        pre += ['-headers', extra]
+    cmd = [
+        ffmpeg_path, *pre,
         '-progress', job['progress_path'],
         '-i', input_url, '-c', 'copy', '-f', 'matroska', '-y', part,
     ]
@@ -1824,6 +1897,7 @@ def native_host_loop():
                 url    = msg.get('streamUrl', '')
                 title  = msg.get('title')
                 slave_urls = msg.get('slaveUrls', [])
+                browser_headers = _clean_headers(msg.get('browserHeaders'))
                 if not player or not url:
                     _reply({'success': False, 'error': 'Missing playerPath or streamUrl'}, seq)
                     return
@@ -1869,6 +1943,12 @@ def native_host_loop():
                     if sub_arg:
                         cmd.append(f'--sub-file={sub_arg}')
                         sys.stderr.write(f'[native_host] Attached SRT file via --sub-file: {sub_arg}\n')
+                extra = _player_headers_args(player, browser_headers)
+                if extra:
+                    cmd.extend(extra)
+                    sys.stderr.write(
+                        f'[native_host] Player headers: {len(extra)} option(s) '
+                        f'({_hdr(browser_headers, "user-agent") or "-"})\n')
 
                 proc = subprocess.Popen(cmd, shell=False)
                 pid  = proc.pid
@@ -1919,6 +1999,7 @@ def native_host_loop():
                 dl_title     = msg.get('title', 'video')
                 quality      = msg.get('quality', '')
                 save_path    = msg.get('savePath') or ''
+                job_headers  = _clean_headers(msg.get('browserHeaders'))
                 if not playlist_url:
                     _reply({'success': False, 'error': 'Missing playlistUrl'}, seq)
                     return
@@ -1961,6 +2042,7 @@ def native_host_loop():
                     'phase':           'preparing',
                     'duration':        None,
                     'live':            False,
+                    'headers':         job_headers,
                     'out_time':        0.0,
                     'segments_total':  0,
                     'segments_done':   0,
