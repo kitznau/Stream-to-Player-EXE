@@ -1,2 +1,5 @@
 config.json
 Stream-to-Player.exe
+/rust_app/target/debug
+/rust_app/target/release/build
+/rust_app/target

@@ -1,0 +1,63 @@
+[package]
+name = "stream-to-player"
+version = "2.1.9"
+edition = "2021"
+description = "High-performance Rust implementation of Stream-to-Player native messaging host, DLNA caster, and HLS proxy"
+
+[dependencies]
+# Async runtime and primitives
+tokio = { version = "1.38", features = ["full"] }
+
+# Serialization and data structures
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bytes = "1.6"
+form_urlencoded = "1.2"
+futures-util = "0.3"
+async-stream = "0.3"
+
+# HTTP client for UPnP SOAP, HLS manifest & segment fetching
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "blocking"] }
+
+# Lightweight HTTP server for HLS loopback and Echo server
+hyper = { version = "1.4", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+
+# Regular expressions for M3U8 rewriting, SSDP headers, and time parsing
+regex = "1.10"
+
+# XML parsing for DLNA device descriptions and TTML subtitles
+quick-xml = { version = "0.36", features = ["serialize"] }
+
+# Base64 decoding for data URI subtitles
+base64 = "0.22"
+
+# Executable lookup across PATH
+which = "6.0"
+
+# Windows-specific integrations (Registry, Mutex, Thread Execution State, Dialogs)
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_Console",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Storage_FileSystem",
+] }
+
+[build-dependencies]
+# Embeds application icon and Windows version metadata into the binary
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
