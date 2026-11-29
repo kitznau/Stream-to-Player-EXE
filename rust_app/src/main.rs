@@ -11,12 +11,14 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod chooser;
 mod dlna;
 mod firefox;
 mod hls_proxy;
 mod mkv_remux;
 mod native_host;
 mod settings;
+mod status;
 mod subtitles;
 mod tray;
 
@@ -143,7 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if is_native_pipe {
         // Launched by browser as Native Messaging Host
         let cfg = cfg_mgr.get().await;
-        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
+        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085, cfg.hls_buffer_secs);
         let mkv_mgr = Arc::new(MkvJobManager::new());
 
         if is_primary_instance {
@@ -185,9 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         set_sleep_block(true);
 
         let cfg = cfg_mgr.get().await;
-        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
+        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085, cfg.hls_buffer_secs);
         start_background_http(&cfg, &proxy).await;
-
         start_dlna_poller(cfg_mgr.clone());
         auto_discover_dlna(cfg_mgr.clone()).await;
 

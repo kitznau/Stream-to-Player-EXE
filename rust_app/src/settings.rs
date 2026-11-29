@@ -44,9 +44,13 @@ const ID_DLNA_HOST: i32 = 101;
 const ID_DLNA_PORT: i32 = 102;
 const ID_STATUS: i32 = 103;
 const ID_DEVICE: i32 = 104;
+const ID_KEEP_ALIVE: i32 = 105;
+const ID_TRANSCODE_H265: i32 = 106;
+const ID_PLAY_H265: i32 = 107;
 const ID_HINT: i32 = 12;
 const ID_SEC_NET: i32 = 13;
 const ID_SEC_TV: i32 = 14;
+const ID_SEC_PLAY: i32 = 15;
 const ID_SAVE: i32 = 200;
 const ID_AUTO_IP: i32 = 201;
 const ID_FIND_TV: i32 = 202;
@@ -64,6 +68,7 @@ const WS_VISIBLE: u32 = 0x10000000;
 const WS_CHILD: u32 = 0x40000000;
 const WS_TABSTOP: u32 = 0x00010000;
 const BS_OWNERDRAW: u32 = 0x0000000B;
+const BS_AUTOCHECKBOX: u32 = 0x00000003;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const SS_LEFT: u32 = 0x00000000;
 
@@ -75,9 +80,13 @@ const WM_DRAWITEM: u32 = 0x002B;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETFONT: u32 = 0x0031;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: usize = 0x0001;
@@ -85,6 +94,7 @@ const EC_RIGHTMARGIN: usize = 0x0002;
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
 const SW_SHOW: i32 = 5;
+const SW_HIDE: i32 = 0;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const MB_ICONERROR: u32 = 0x00000010;
@@ -119,17 +129,19 @@ const C_BTN_BORDER: u32 = 0x00DFD8D3; // #D3D8DF
 
 // ── Layout (96-DPI logical units) ──────────────────────────────────────────
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 320;
+const CLIENT_H: i32 = 470;
 const CARD_X: i32 = 20;
 const CARD_W: i32 = 520;
 const CARD1_Y: i32 = 16;
 const CARD1_H: i32 = 114;
 const CARD2_Y: i32 = 142;
-const CARD2_H: i32 = 92;
+const CARD2_H: i32 = 146;
+const CARD3_Y: i32 = 300;
+const CARD3_H: i32 = 64;
 const LABEL_X: i32 = 36;
 const FIELD_X: i32 = 176;
 const FIELD_R: i32 = 524;
-const BTN_Y: i32 = 268;
+const BTN_Y: i32 = 396;
 const BTN_H: i32 = 36;
 
 /// Input boxes: (control id, x, y, width, height) in 96-DPI units.
@@ -444,6 +456,37 @@ unsafe fn button(
     let hwnd = control(parent, "BUTTON", text, id, x, y, w, h, WS_TABSTOP | BS_OWNERDRAW, font);
     SetWindowSubclass(hwnd, button_subclass, 1, 0);
     hwnd
+}
+
+/// Creates a native auto-checkbox (used for the two play-proxy modes).
+unsafe fn checkbox(
+    parent: isize,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: isize,
+) -> isize {
+    control(parent, "BUTTON", text, id, x, y, w, h, WS_TABSTOP | BS_AUTOCHECKBOX, font)
+}
+
+unsafe fn set_checked(hwnd: isize, id: i32, checked: bool) {
+    let control = GetDlgItem(hwnd, id);
+    if control != 0 {
+        SendMessageW(
+            control,
+            BM_SETCHECK,
+            if checked { BST_CHECKED } else { 0 },
+            0,
+        );
+    }
+}
+
+unsafe fn is_checked(hwnd: isize, id: i32) -> bool {
+    let control = GetDlgItem(hwnd, id);
+    control != 0 && SendMessageW(control, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
 }
 
 unsafe extern "system" fn button_subclass(
@@ -786,11 +829,58 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     control(hwnd, "STATIC", "Find TV scans the local network for DLNA renderers.",
         ID_HINT, s(LABEL_X), s(CARD2_Y + 62), s(FIELD_R - LABEL_X), s(18), SS_LEFT, font_small);
 
+    // Play-proxy modes are only meaningful once a renderer has been found, so
+    // they are created hidden and revealed after a successful discovery.
+    let has_tv = !cfg.dlna_friendly_name.is_empty() || !cfg.dlna_control_url.is_empty();
+    let keep_alive_box = checkbox(
+        hwnd,
+        "Keep-alive playback (persistent server session)",
+        ID_KEEP_ALIVE,
+        s(LABEL_X),
+        s(CARD2_Y + 92),
+        s(FIELD_R - LABEL_X),
+        s(22),
+        font,
+    );
+    let h265_box = checkbox(
+        hwnd,
+        "Transcode stream to H.265 (HEVC, needs ffmpeg)",
+        ID_TRANSCODE_H265,
+        s(LABEL_X),
+        s(CARD2_Y + 118),
+        s(FIELD_R - LABEL_X),
+        s(22),
+        font,
+    );
+    set_checked(hwnd, ID_KEEP_ALIVE, cfg.keep_alive_playback);
+    set_checked(hwnd, ID_TRANSCODE_H265, cfg.transcode_h265);
+    if !has_tv {
+        ShowWindow(keep_alive_box, SW_HIDE);
+        ShowWindow(h265_box, SW_HIDE);
+    }
+
+    // ── Play card ─────────────────────────────────────────────────────────
+    // Independent from TV cast: always visible, so Play can be routed through
+    // the proxy with H.265 even when no renderer has been discovered.
+    control(hwnd, "STATIC", "Play", ID_SEC_PLAY,
+        s(LABEL_X), s(CARD3_Y + 12), s(200), s(18), SS_LEFT, font_semibold);
+    checkbox(
+        hwnd,
+        "Play via proxy — transcode to H.265 (needs ffmpeg)",
+        ID_PLAY_H265,
+        s(LABEL_X),
+        s(CARD3_Y + 38),
+        s(FIELD_R - LABEL_X),
+        s(22),
+        font,
+    );
+    set_checked(hwnd, ID_PLAY_H265, cfg.play_transcode_h265);
+
     // ── Footer: status + actions ──────────────────────────────────────────
     control(hwnd, "STATIC", "", ID_STATUS,
-        s(CARD_X), s(242), s(CARD_W), s(18), SS_LEFT, font_small);
+        s(CARD_X), s(CARD3_Y + CARD3_H + 8), s(CARD_W), s(18), SS_LEFT, font_small);
 
-    // Secondary utilities on the left, dismiss + primary on the right.
+    // Secondary utilities on the left, primary action on the right.
     let autostart_label = if crate::firefox::is_autostart_enabled() {
         "Startup: ON"
     } else {
@@ -801,7 +891,6 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     button(hwnd, "Find TV", ID_FIND_TV, s(CARD_X + 86), s(BTN_Y), s(80), s(BTN_H), font);
     button(hwnd, "Register", ID_REGISTER, s(CARD_X + 172), s(BTN_Y), s(80), s(BTN_H), font);
     button(hwnd, autostart_label, ID_AUTOSTART, s(CARD_X + 258), s(BTN_Y), s(96), s(BTN_H), font);
-    button(hwnd, "Close", ID_CLOSE, s(CARD_X + 384), s(BTN_Y), s(66), s(BTN_H), font);
     button(hwnd, "Save", ID_SAVE, s(CARD_X + 456), s(BTN_Y), s(64), s(BTN_H), font_semibold);
 
     set_text(ip_edit, &cfg.computer_ip);
@@ -856,6 +945,7 @@ unsafe extern "system" fn settings_window_proc(
             let right = scale(CARD_X + CARD_W);
             card(hdc, left, scale(CARD1_Y), right, scale(CARD1_Y + CARD1_H), 12, C_CARD, C_BORDER);
             card(hdc, left, scale(CARD2_Y), right, scale(CARD2_Y + CARD2_H), 12, C_CARD, C_BORDER);
+            card(hdc, left, scale(CARD3_Y), right, scale(CARD3_Y + CARD3_H), 12, C_CARD, C_BORDER);
 
             // Input frames (the EDIT strips themselves are borderless children).
             let focused = FOCUS_ID.load(Ordering::SeqCst);
@@ -922,8 +1012,7 @@ unsafe extern "system" fn settings_window_proc(
 
             match id {
                 ID_SAVE | IDOK => save_settings(hwnd),
-                ID_AUTO_IP => {
-                    let ip = detect_lan_ip();
+                ID_AUTO_IP => {                    let ip = detect_lan_ip();
                     set_text(GetDlgItem(hwnd, ID_IP), &ip);
                     set_text(
                         GetDlgItem(hwnd, ID_STATUS),
@@ -958,6 +1047,12 @@ unsafe extern "system" fn settings_window_proc(
             }
             0
         }
+        WM_CTLCOLORBTN => {
+            // Checkboxes sit on a white card; keep their background consistent.
+            let hdc = w_param as isize;
+            SetBkMode(hdc, TRANSPARENT);
+            BRUSH_WHITE.load(Ordering::SeqCst)
+        }
         WM_CTLCOLORSTATIC => {
             // wParam = HDC of the control, lParam = control HWND.
             let hdc = w_param as isize;
@@ -965,7 +1060,7 @@ unsafe extern "system" fn settings_window_proc(
             SetBkMode(hdc, TRANSPARENT);
             match id {
                 ID_HINT | ID_STATUS => SetTextColor(hdc, C_MUTED),
-                ID_SEC_NET | ID_SEC_TV => SetTextColor(hdc, C_TEXT),
+                ID_SEC_NET | ID_SEC_TV | ID_SEC_PLAY => SetTextColor(hdc, C_TEXT),
                 _ => SetTextColor(hdc, C_LABEL),
             };
             // Status sits on the page background; everything else on a card.
@@ -1040,12 +1135,21 @@ unsafe fn save_settings(hwnd: isize) {
     let Some(cfg) = cfg else {
         return;
     };
+    let keep_alive = is_checked(hwnd, ID_KEEP_ALIVE);
+    let transcode_h265 = is_checked(hwnd, ID_TRANSCODE_H265);
+    let play_transcode_h265 = is_checked(hwnd, ID_PLAY_H265);
     match block_on(cfg.update(|c| {
         c.computer_ip = ip;
         c.dlna_host = host;
         c.dlna_port = port;
+        c.keep_alive_playback = keep_alive;
+        c.transcode_h265 = transcode_h265;
+        c.play_transcode_h265 = play_transcode_h265;
     })) {
-        Ok(_) => set_text(GetDlgItem(hwnd, ID_STATUS), "Saved"),
+        Ok(_) => {
+            // Requirement: Save persists and closes the window immediately.
+            DestroyWindow(hwnd);
+        }
         Err(e) => message_box(hwnd, &format!("Save error: {}", e), "Save error"),
     }
 }
@@ -1057,7 +1161,7 @@ unsafe fn find_tv(hwnd: isize) {
         return;
     };
     std::thread::spawn(move || {
-        let result = block_on(crate::dlna::discover_dlna(&cfg));
+        let result = block_on(crate::dlna::discover_dlna(&cfg, true));
         let text = match result {
             Ok((true, info)) => format!("Found: {}", info),
             Ok((false, info)) => format!("Not found: {}", info),
@@ -1081,6 +1185,14 @@ unsafe fn find_tv(hwnd: isize) {
                     &snapshot.dlna_friendly_name
                 },
             );
+            // The two play-proxy modes become available as soon as a renderer
+            // is known (they were created hidden on a fresh install).
+            if !snapshot.dlna_friendly_name.is_empty() || !snapshot.dlna_control_url.is_empty() {
+                ShowWindow(GetDlgItem(hwnd, ID_KEEP_ALIVE), SW_SHOW);
+                ShowWindow(GetDlgItem(hwnd, ID_TRANSCODE_H265), SW_SHOW);
+                set_checked(hwnd, ID_KEEP_ALIVE, snapshot.keep_alive_playback);
+                set_checked(hwnd, ID_TRANSCODE_H265, snapshot.transcode_h265);
+            }
         }
     });
 }

@@ -187,15 +187,24 @@ unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize
                         .cloned()
                         .unwrap_or_else(|| "Stream to Player".to_string());
                     let title_wide = to_wide_null(&title_text);
-                    let player_wide = to_wide_null(if crate::native_host::any_player_running() {
+                    // The player may be running in a separate native-host
+                    // process, so combine the local registry with the shared
+                    // heartbeat beacon.
+                    let beacon = crate::status::snapshot();
+                    let player_active =
+                        crate::native_host::any_player_running() || beacon.players;
+                    let player_wide = to_wide_null(if player_active {
                         "● Player  [playing]"
                     } else {
                         "○ Player  (idle)"
                     });
                     // Accurate status for the HTTP server / active HLS reverse-proxy
-                    let proxy_wide = to_wide_null(if crate::hls_proxy::proxy_session_active() {
+                    let proxy_session =
+                        crate::hls_proxy::proxy_session_active() || beacon.proxy_session;
+                    let proxy_server = crate::hls_proxy::proxy_active() || beacon.proxy_server;
+                    let proxy_wide = to_wide_null(if proxy_session {
                         "● Proxy  [streaming]"
-                    } else if crate::hls_proxy::proxy_active() {
+                    } else if proxy_server {
                         "● Server  [ready :8085]"
                     } else {
                         "○ Server  (idle)"
