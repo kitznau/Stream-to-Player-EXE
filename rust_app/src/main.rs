@@ -11,7 +11,6 @@
 #![windows_subsystem = "windows"]
 
 mod config;
-mod chooser;
 mod dlna;
 mod firefox;
 mod hls_proxy;
@@ -22,12 +21,13 @@ mod status;
 mod subtitles;
 mod tray;
 
-use config::ConfigManager;
+use config::{is_video_file, ConfigManager};
 use dlna::{auto_discover_dlna, start_dlna_poller};
 use firefox::register_native_host;
 use hls_proxy::HlsProxy;
 use mkv_remux::MkvJobManager;
 use native_host::run_native_host_loop;
+use std::path::Path;
 use std::sync::Arc;
 
 pub const APP_NAME: &str = "Stream to Player";
@@ -112,12 +112,67 @@ fn is_stdin_pipe() -> bool {
 /// `/echo` is loopback-only (like Python's separate echo server), so the proxy
 /// can later bind `computer_ip:8085` even while the tray instance is running.
 /// On a host without a LAN address one listener serves both endpoints.
-async fn start_background_http(cfg: &config::AppConfig, proxy: &HlsProxy) {
-    if hls_proxy::is_loopback_ip(&cfg.computer_ip) {
-        let _ = proxy.start().await;
-    } else {
-        let _ = hls_proxy::start_echo_server().await;
+async fn start_background_http(_cfg: &config::AppConfig, proxy: &HlsProxy) {
+    // Always start the proxy - it handles /echo, /proxy, /start_session, /stop_session
+    // The proxy binds to 0.0.0.0:port and serves all endpoints
+    let _ = proxy.start().await;
+}
+
+/// Handles auto-casting a local video file to the TV.
+/// Starts the HLS proxy to serve the file locally and casts it via DLNA.
+async fn auto_cast_local_file(
+    cfg_mgr: &ConfigManager,
+    file_path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cfg = cfg_mgr.get().await;
+    
+    // Check if DLNA is configured
+    if cfg.dlna_control_url.is_empty() {
+        eprintln!("[{}] No TV configured. Use 'Find TV' in Settings.", APP_NAME);
+        return Ok(());
     }
+    
+    // Get the LAN IP for the proxy URL
+    let lan_ip = &cfg.computer_ip;
+    if lan_ip.is_empty() || lan_ip == "127.0.0.1" || lan_ip.eq_ignore_ascii_case("localhost") {
+        eprintln!("[{}] No valid LAN IP configured. Set Computer IP in Settings.", APP_NAME);
+        return Ok(());
+    }
+    
+    // Try to start the HLS proxy (will try ports 8085-8094 internally)
+    let proxy = HlsProxy::new(lan_ip.clone(), 8085);
+    if !proxy.is_running().await {
+        if let Err(e) = proxy.start().await {
+            eprintln!("[{}] Failed to start HLS proxy: {}", APP_NAME, e);
+            return Err(e.into());
+        }
+    }
+    
+    // Create a file:// URL for the local file
+    let file_url = format!("file://{}", file_path.to_string_lossy().replace('\\', "/"));
+    
+    // Start a new proxy session for this file
+    proxy.new_session(&file_url, None).await;
+    hls_proxy::set_proxy_session(true);
+    
+    // Get the proxy URL for the file
+    let proxy_url = proxy.url_for(&file_url).await;
+    
+    // Cast to TV
+    let title = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Video");
+    
+    let result = dlna::dlna_cast(cfg_mgr, proxy_url, title).await;
+    
+    if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        println!("[{}] Started casting '{}' to TV", APP_NAME, title);
+    } else {
+        eprintln!("[{}] Failed to cast: {}", APP_NAME, result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error"));
+    }
+    
+    Ok(())
 }
 
 #[tokio::main]
@@ -127,6 +182,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let cfg_mgr = ConfigManager::load();
     let is_native_pipe = is_stdin_pipe();
+
+    // Collect command-line arguments (skip the program name)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    
+    // Check for video file arguments (not starting with --)
+    let video_files: Vec<&str> = args.iter()
+        .filter(|a| !a.starts_with("--"))
+        .filter(|a| is_video_file(Path::new(a)))
+        .map(|s| s.as_str())
+        .collect();
+    
+    // If video files provided, auto-cast them to TV
+    if !video_files.is_empty() {
+        // Start background services if needed
+        let mutex_name = format!("Global\\{}", APP_NAME);
+        let mutex_handle = acquire_single_instance_mutex(&mutex_name);
+        let is_primary_instance = mutex_handle.is_some();
+        
+        if is_primary_instance {
+            let _ = register_native_host();
+            set_sleep_block(true);
+            
+            let cfg = cfg_mgr.get().await;
+            let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
+            start_background_http(&cfg, &proxy).await;
+            start_dlna_poller(cfg_mgr.clone());
+            auto_discover_dlna(cfg_mgr.clone()).await;
+        }
+        
+        // Cast each video file
+        for file_path in video_files {
+            let path = Path::new(file_path);
+            if path.exists() {
+                if let Err(e) = auto_cast_local_file(&cfg_mgr, path).await {
+                    eprintln!("[{}] Error casting '{}': {}", APP_NAME, file_path, e);
+                }
+            } else {
+                eprintln!("[{}] File not found: {}", APP_NAME, file_path);
+            }
+        }
+        
+        // Keep the process alive to maintain the proxy session
+        // In a real scenario, we'd wait for the stream to finish
+        println!("[{}] Press Ctrl+C to stop casting", APP_NAME);
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    }
 
     // `stream-to-player.exe --settings` opens the configuration window directly
     // (handy from a shortcut, and it does not start the background services).
@@ -145,7 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if is_native_pipe {
         // Launched by browser as Native Messaging Host
         let cfg = cfg_mgr.get().await;
-        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085, cfg.hls_buffer_secs);
+        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
         let mkv_mgr = Arc::new(MkvJobManager::new());
 
         if is_primary_instance {
@@ -168,9 +270,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cfg_mgr.clone(),
             );
         } else {
-            // A tray instance already owns the services; still answer /echo
-            // when that address is free (Python attempts it in every process).
-            let _ = hls_proxy::start_echo_server().await;
+            // A tray instance already owns the services and the proxy (port 8085).
+            // No need to start a separate echo server - the primary's proxy handles /echo.
         }
 
         // Run stdin/stdout native messaging event loop
@@ -187,8 +288,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         set_sleep_block(true);
 
         let cfg = cfg_mgr.get().await;
-        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085, cfg.hls_buffer_secs);
+        let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
         start_background_http(&cfg, &proxy).await;
+
         start_dlna_poller(cfg_mgr.clone());
         auto_discover_dlna(cfg_mgr.clone()).await;
 

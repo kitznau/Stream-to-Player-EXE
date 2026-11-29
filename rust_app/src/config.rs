@@ -12,9 +12,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
 use tokio::sync::RwLock;
 
 /// Application configuration matching the original JSON schema.
@@ -41,43 +39,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub dlna_last_discovered: f64,
 
-    /// RAM pre-fetch buffer depth for HLS proxy segments (seconds).
-    /// Pre-fetches enough upcoming segments to cover this duration so slow
-    /// LAN/Wi-Fi connections never stall while waiting for upstream data.
-    /// Clamped to 5–10 s at runtime; 0 disables buffering entirely.
-    #[serde(default = "default_hls_buffer_secs")]
-    pub hls_buffer_secs: u8,
-
-    /// Play-proxy mode: keep the upstream HTTP connection and any server-side
-    /// playback session alive while a cast is running.
-    ///
-    /// Some CDNs bind a signed playlist/segment URL to a short-lived session and
-    /// drop it as soon as the client goes quiet (or uses a new TCP connection).
-    /// When enabled the proxy reuses one pooled keep-alive connection and pings
-    /// the playlist while the TV is playing.
     #[serde(default)]
     pub keep_alive_playback: bool,
-
-    /// Play-proxy mode: transcode the cast stream to H.265/HEVC on the fly.
-    ///
-    /// Uses ffmpeg (libx265) to repackage the upstream HLS stream as HEVC in
-    /// MPEG-TS, which lets older DLNA renderers play sources they cannot decode
-    /// directly while using noticeably less LAN bandwidth.
-    #[serde(default)]
-    pub transcode_h265: bool,
-
-    /// Play-proxy mode: route the external player ("Play") through the HLS
-    /// proxy and transcode the stream to H.265/HEVC on the fly.
-    ///
-    /// This is deliberately independent from `transcode_h265` (TV cast): it
-    /// only affects the `openPlayer` action, so enabling it does not change
-    /// how DLNA casting behaves and it does not require a discovered TV.
-    #[serde(default)]
-    pub play_transcode_h265: bool,
-}
-
-fn default_hls_buffer_secs() -> u8 {
-    7
 }
 
 impl Default for AppConfig {
@@ -90,10 +53,7 @@ impl Default for AppConfig {
             dlna_control_url: String::new(),
             dlna_friendly_name: String::new(),
             dlna_last_discovered: 0.0,
-            hls_buffer_secs: default_hls_buffer_secs(),
             keep_alive_playback: false,
-            transcode_h265: false,
-            play_transcode_h265: false,
         }
     }
 }
@@ -185,28 +145,24 @@ pub fn detect_lan_ip() -> String {
 }
 
 /// Thread-safe container wrapping the shared configuration state.
-///
-/// The configuration file is the single source of truth across processes: the
-/// tray/background instance and the browser-spawned native host each hold their
-/// own `ConfigManager`. `get()` therefore re-reads the file whenever its
-/// modification time changed, so a TV picked in Settings takes effect
-/// immediately instead of after restarting the host.
 #[derive(Clone)]
 pub struct ConfigManager {
     inner: Arc<RwLock<AppConfig>>,
     path: PathBuf,
-    /// File modification time (UNIX epoch nanoseconds, 0 = unknown/missing).
-    last_mtime: Arc<AtomicU64>,
 }
 
-/// Returns the file's modification time as epoch nanoseconds (0 when absent).
-fn mtime_nanos(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+/// Checks if a file path has a video file extension.
+pub fn is_video_file(path: &Path) -> bool {
+    const VIDEO_EXTENSIONS: &[&str] = &[
+        "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
+        "3gp", "ts", "mts", "m2ts", "vob", "ogv", "divx", "xvid", "rm", "rmvb",
+        "asf", "m2v", "m1v", "dv", "f4v",
+    ];
+    
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| VIDEO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or(false)
 }
 
 impl ConfigManager {
@@ -220,12 +176,10 @@ impl ConfigManager {
             cfg.computer_ip = detect_lan_ip();
             cfg
         };
-        let mtime = mtime_nanos(&path);
 
         Self {
             inner: Arc::new(RwLock::new(config)),
             path,
-            last_mtime: Arc::new(AtomicU64::new(mtime)),
         }
     }
 
@@ -240,22 +194,8 @@ impl ConfigManager {
         Ok(cfg)
     }
 
-    /// Reloads the file when another process (Settings) has written a newer
-    /// revision. The metadata check is cheap and happens on every `get()`.
-    async fn reload_if_changed(&self) {
-        let mtime = mtime_nanos(&self.path);
-        if self.last_mtime.swap(mtime, Ordering::SeqCst) != mtime {
-            // Drop the non-Send error before awaiting the write lock.
-            let reloaded = Self::read_from_file(&self.path).ok();
-            if let Some(cfg) = reloaded {
-                *self.inner.write().await = cfg;
-            }
-        }
-    }
-
     /// Obtains a read lock to snapshot current settings.
     pub async fn get(&self) -> AppConfig {
-        self.reload_if_changed().await;
         self.inner.read().await.clone()
     }
 
@@ -268,27 +208,8 @@ impl ConfigManager {
         update_fn(&mut lock);
 
         let serialized = serde_json::to_string_pretty(&*lock)?;
-
-        // Write to a unique temp file and rename over the target: a concurrent
-        // reader in another process must never observe a half-written file.
-        let file_name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "config.json".to_string());
-        let tmp = self.path.with_file_name(format!(
-            "{}.{}.tmp",
-            file_name,
-            std::process::id()
-        ));
-        let mut file = File::create(&tmp)?;
+        let mut file = File::create(&self.path)?;
         file.write_all(serialized.as_bytes())?;
-        file.flush()?;
-        drop(file);
-        std::fs::rename(&tmp, &self.path)?;
-
-        self.last_mtime
-            .store(mtime_nanos(&self.path), Ordering::SeqCst);
         Ok(())
     }
 }

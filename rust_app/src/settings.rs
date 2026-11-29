@@ -23,6 +23,7 @@
 //!   responsive, then updates the fields and the status line.
 
 use crate::config::{detect_lan_ip, ConfigManager};
+use crate::dlna::DiscoveredDevice;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::os::windows::ffi::OsStrExt;
@@ -38,25 +39,27 @@ static SETTINGS_CFG: LazyLock<Mutex<Option<ConfigManager>>> = LazyLock::new(|| M
 static FONTS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static BRUSH_WHITE: AtomicIsize = AtomicIsize::new(0);
 static BRUSH_BODY: AtomicIsize = AtomicIsize::new(0);
+static KEEP_ALIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const ID_IP: i32 = 100;
 const ID_DLNA_HOST: i32 = 101;
 const ID_DLNA_PORT: i32 = 102;
 const ID_STATUS: i32 = 103;
 const ID_DEVICE: i32 = 104;
-const ID_KEEP_ALIVE: i32 = 105;
-const ID_TRANSCODE_H265: i32 = 106;
-const ID_PLAY_H265: i32 = 107;
 const ID_HINT: i32 = 12;
 const ID_SEC_NET: i32 = 13;
 const ID_SEC_TV: i32 = 14;
-const ID_SEC_PLAY: i32 = 15;
 const ID_SAVE: i32 = 200;
 const ID_AUTO_IP: i32 = 201;
 const ID_FIND_TV: i32 = 202;
 const ID_REGISTER: i32 = 203;
-const ID_CLOSE: i32 = 204;
 const ID_AUTOSTART: i32 = 205;
+const ID_KEEP_ALIVE: i32 = 210;
+
+// TV Selection Window IDs
+const ID_TV_LIST: i32 = 300;
+const ID_TV_SELECT: i32 = 301;
+const ID_TV_CANCEL: i32 = 302;
 
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
@@ -80,13 +83,15 @@ const WM_DRAWITEM: u32 = 0x002B;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETFONT: u32 = 0x0031;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
-const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LBUTTONDOWN: u32 = 0x0201;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_CHECKED: usize = 1;
+const WM_ERASEBKGND: u32 = 0x0014;
+const LB_ADDSTRING: u32 = 0x0180;
+// Listbox styles
+const LBS_NOTIFY: u32 = 0x0001;
+const WS_VSCROLL: u32 = 0x00200000;
+const WS_BORDER: u32 = 0x00800000;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: usize = 0x0001;
@@ -102,6 +107,8 @@ const MB_OK: u32 = 0x00000000;
 const TRANSPARENT: i32 = 1;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
+
+const WS_EX_COMPOSITED: u32 = 0x02000000;
 
 const ODT_BUTTON: u32 = 4;
 const ODS_SELECTED: u32 = 0x0001;
@@ -129,19 +136,17 @@ const C_BTN_BORDER: u32 = 0x00DFD8D3; // #D3D8DF
 
 // ── Layout (96-DPI logical units) ──────────────────────────────────────────
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 470;
+const CLIENT_H: i32 = 360;
 const CARD_X: i32 = 20;
 const CARD_W: i32 = 520;
 const CARD1_Y: i32 = 16;
 const CARD1_H: i32 = 114;
 const CARD2_Y: i32 = 142;
-const CARD2_H: i32 = 146;
-const CARD3_Y: i32 = 300;
-const CARD3_H: i32 = 64;
+const CARD2_H: i32 = 130;
 const LABEL_X: i32 = 36;
 const FIELD_X: i32 = 176;
 const FIELD_R: i32 = 524;
-const BTN_Y: i32 = 396;
+const BTN_Y: i32 = 316;
 const BTN_H: i32 = 36;
 
 /// Input boxes: (control id, x, y, width, height) in 96-DPI units.
@@ -301,6 +306,10 @@ extern "system" {
     fn GetWindowTextLengthW(hWnd: isize) -> i32;
     fn GetDC(hWnd: isize) -> isize;
     fn ReleaseDC(hWnd: isize, hdc: isize) -> i32;
+    fn GetWindowRect(hWnd: isize, lpRect: *mut RECT) -> i32;
+    fn GetParent(hWnd: isize) -> isize;
+    fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+    fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
 }
 
 #[link(name = "comctl32")]
@@ -458,37 +467,6 @@ unsafe fn button(
     hwnd
 }
 
-/// Creates a native auto-checkbox (used for the two play-proxy modes).
-unsafe fn checkbox(
-    parent: isize,
-    text: &str,
-    id: i32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font: isize,
-) -> isize {
-    control(parent, "BUTTON", text, id, x, y, w, h, WS_TABSTOP | BS_AUTOCHECKBOX, font)
-}
-
-unsafe fn set_checked(hwnd: isize, id: i32, checked: bool) {
-    let control = GetDlgItem(hwnd, id);
-    if control != 0 {
-        SendMessageW(
-            control,
-            BM_SETCHECK,
-            if checked { BST_CHECKED } else { 0 },
-            0,
-        );
-    }
-}
-
-unsafe fn is_checked(hwnd: isize, id: i32) -> bool {
-    let control = GetDlgItem(hwnd, id);
-    control != 0 && SendMessageW(control, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
-}
-
 unsafe extern "system" fn button_subclass(
     hwnd: isize,
     msg: u32,
@@ -575,6 +553,41 @@ unsafe fn field(
         margins,
     );
     edit
+}
+
+/// Creates a native auto-checkbox. Pass `visible=false` to hide it initially.
+unsafe fn checkbox(
+    parent: isize,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: isize,
+    visible: bool,
+) -> isize {
+    let style = if visible {
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX
+    } else {
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX
+    };
+    let hwnd = CreateWindowExW(
+        0,
+        to_wide("BUTTON").as_ptr(),
+        to_wide(text).as_ptr(),
+        style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        id as isize,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null_mut(),
+    );
+    set_font(hwnd, font);
+    hwnd
 }
 
 unsafe fn text_of(hwnd: isize) -> String {
@@ -776,7 +789,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
 
     let title = to_wide("Stream to Player");
     let hwnd = CreateWindowExW(
-        0,
+        WS_EX_COMPOSITED,
         class_name.as_ptr(),
         title.as_ptr(),
         style,
@@ -829,56 +842,23 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     control(hwnd, "STATIC", "Find TV scans the local network for DLNA renderers.",
         ID_HINT, s(LABEL_X), s(CARD2_Y + 62), s(FIELD_R - LABEL_X), s(18), SS_LEFT, font_small);
 
-    // Play-proxy modes are only meaningful once a renderer has been found, so
-    // they are created hidden and revealed after a successful discovery.
-    let has_tv = !cfg.dlna_friendly_name.is_empty() || !cfg.dlna_control_url.is_empty();
+    // Play-proxy mode checkboxes — hidden until a TV is configured, then shown.
+    let tv_configured = !cfg.dlna_friendly_name.is_empty();
     let keep_alive_box = checkbox(
         hwnd,
-        "Keep-alive playback (persistent server session)",
+        "Keep-alive playback (ping playlist every 15 s)",
         ID_KEEP_ALIVE,
-        s(LABEL_X),
-        s(CARD2_Y + 92),
-        s(FIELD_R - LABEL_X),
-        s(22),
-        font,
+        s(LABEL_X), s(CARD2_Y + 88), s(FIELD_R - LABEL_X), s(22),
+        font, tv_configured,
     );
-    let h265_box = checkbox(
-        hwnd,
-        "Transcode stream to H.265 (HEVC, needs ffmpeg)",
-        ID_TRANSCODE_H265,
-        s(LABEL_X),
-        s(CARD2_Y + 118),
-        s(FIELD_R - LABEL_X),
-        s(22),
-        font,
-    );
-    set_checked(hwnd, ID_KEEP_ALIVE, cfg.keep_alive_playback);
-    set_checked(hwnd, ID_TRANSCODE_H265, cfg.transcode_h265);
-    if !has_tv {
-        ShowWindow(keep_alive_box, SW_HIDE);
-        ShowWindow(h265_box, SW_HIDE);
-    }
-
-    // ── Play card ─────────────────────────────────────────────────────────
-    // Independent from TV cast: always visible, so Play can be routed through
-    // the proxy with H.265 even when no renderer has been discovered.
-    control(hwnd, "STATIC", "Play", ID_SEC_PLAY,
-        s(LABEL_X), s(CARD3_Y + 12), s(200), s(18), SS_LEFT, font_semibold);
-    checkbox(
-        hwnd,
-        "Play via proxy — transcode to H.265 (needs ffmpeg)",
-        ID_PLAY_H265,
-        s(LABEL_X),
-        s(CARD3_Y + 38),
-        s(FIELD_R - LABEL_X),
-        s(22),
-        font,
-    );
-    set_checked(hwnd, ID_PLAY_H265, cfg.play_transcode_h265);
+    KEEP_ALIVE_HWND.store(keep_alive_box, Ordering::SeqCst);
+    // Set initial check state from config.
+    let keep_alive = cfg.keep_alive_playback;
+    SendMessageW(keep_alive_box, 0x00F1, if keep_alive { 1 } else { 0 }, 0); // BM_SETCHECK
 
     // ── Footer: status + actions ──────────────────────────────────────────
     control(hwnd, "STATIC", "", ID_STATUS,
-        s(CARD_X), s(CARD3_Y + CARD3_H + 8), s(CARD_W), s(18), SS_LEFT, font_small);
+        s(CARD_X), s(290), s(CARD_W), s(18), SS_LEFT, font_small);
 
     // Secondary utilities on the left, primary action on the right.
     let autostart_label = if crate::firefox::is_autostart_enabled() {
@@ -930,6 +910,10 @@ unsafe extern "system" fn settings_window_proc(
     l_param: isize,
 ) -> isize {
     match msg {
+        WM_ERASEBKGND => {
+            // Returning 1 (no background erase) prevents flicker on repaint.
+            1
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -945,7 +929,6 @@ unsafe extern "system" fn settings_window_proc(
             let right = scale(CARD_X + CARD_W);
             card(hdc, left, scale(CARD1_Y), right, scale(CARD1_Y + CARD1_H), 12, C_CARD, C_BORDER);
             card(hdc, left, scale(CARD2_Y), right, scale(CARD2_Y + CARD2_H), 12, C_CARD, C_BORDER);
-            card(hdc, left, scale(CARD3_Y), right, scale(CARD3_Y + CARD3_H), 12, C_CARD, C_BORDER);
 
             // Input frames (the EDIT strips themselves are borderless children).
             let focused = FOCUS_ID.load(Ordering::SeqCst);
@@ -1012,7 +995,8 @@ unsafe extern "system" fn settings_window_proc(
 
             match id {
                 ID_SAVE | IDOK => save_settings(hwnd),
-                ID_AUTO_IP => {                    let ip = detect_lan_ip();
+                ID_AUTO_IP => {
+                    let ip = detect_lan_ip();
                     set_text(GetDlgItem(hwnd, ID_IP), &ip);
                     set_text(
                         GetDlgItem(hwnd, ID_STATUS),
@@ -1040,18 +1024,12 @@ unsafe extern "system" fn settings_window_proc(
                         }
                     }
                 }
-                ID_CLOSE | IDCANCEL => {
+                IDCANCEL => {
                     DestroyWindow(hwnd);
                 }
                 _ => {}
             }
             0
-        }
-        WM_CTLCOLORBTN => {
-            // Checkboxes sit on a white card; keep their background consistent.
-            let hdc = w_param as isize;
-            SetBkMode(hdc, TRANSPARENT);
-            BRUSH_WHITE.load(Ordering::SeqCst)
         }
         WM_CTLCOLORSTATIC => {
             // wParam = HDC of the control, lParam = control HWND.
@@ -1060,7 +1038,7 @@ unsafe extern "system" fn settings_window_proc(
             SetBkMode(hdc, TRANSPARENT);
             match id {
                 ID_HINT | ID_STATUS => SetTextColor(hdc, C_MUTED),
-                ID_SEC_NET | ID_SEC_TV | ID_SEC_PLAY => SetTextColor(hdc, C_TEXT),
+                ID_SEC_NET | ID_SEC_TV => SetTextColor(hdc, C_TEXT),
                 _ => SetTextColor(hdc, C_LABEL),
             };
             // Status sits on the page background; everything else on a card.
@@ -1135,19 +1113,16 @@ unsafe fn save_settings(hwnd: isize) {
     let Some(cfg) = cfg else {
         return;
     };
-    let keep_alive = is_checked(hwnd, ID_KEEP_ALIVE);
-    let transcode_h265 = is_checked(hwnd, ID_TRANSCODE_H265);
-    let play_transcode_h265 = is_checked(hwnd, ID_PLAY_H265);
+    let keep_alive = SendMessageW(KEEP_ALIVE_HWND.load(Ordering::SeqCst), 0x00F0, 0, 0) != 0; // BM_GETCHECK
     match block_on(cfg.update(|c| {
         c.computer_ip = ip;
         c.dlna_host = host;
         c.dlna_port = port;
         c.keep_alive_playback = keep_alive;
-        c.transcode_h265 = transcode_h265;
-        c.play_transcode_h265 = play_transcode_h265;
     })) {
         Ok(_) => {
-            // Requirement: Save persists and closes the window immediately.
+            set_text(GetDlgItem(hwnd, ID_STATUS), "Saved");
+            // Close window after successful save
             DestroyWindow(hwnd);
         }
         Err(e) => message_box(hwnd, &format!("Save error: {}", e), "Save error"),
@@ -1161,38 +1136,319 @@ unsafe fn find_tv(hwnd: isize) {
         return;
     };
     std::thread::spawn(move || {
-        let result = block_on(crate::dlna::discover_dlna(&cfg, true));
-        let text = match result {
-            Ok((true, info)) => format!("Found: {}", info),
-            Ok((false, info)) => format!("Not found: {}", info),
-            Err(e) => format!("Error: {}", e),
-        };
-        let snapshot = block_on(cfg.get());
-        unsafe {
-            let hwnd = hwnd as isize;
-            set_text(GetDlgItem(hwnd, ID_STATUS), &text);
-            set_text(GetDlgItem(hwnd, ID_IP), &snapshot.computer_ip);
-            set_text(GetDlgItem(hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
-            set_text(
-                GetDlgItem(hwnd, ID_DLNA_PORT),
-                &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
-            );
-            set_text(
-                GetDlgItem(hwnd, ID_DEVICE),
-                if snapshot.dlna_friendly_name.is_empty() {
-                    "No TV configured yet"
+        let devices = block_on(crate::dlna::discover_all_dlna(&cfg));
+        match devices {
+            Ok(devices) => {
+                if devices.is_empty() {
+                    let text = "No TV devices found";
+                    let snapshot = block_on(cfg.get());
+                    unsafe {
+                        let hwnd = hwnd as isize;
+                        set_text(GetDlgItem(hwnd, ID_STATUS), text);
+                        set_text(GetDlgItem(hwnd, ID_IP), &snapshot.computer_ip);
+                        set_text(GetDlgItem(hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
+                        set_text(
+                            GetDlgItem(hwnd, ID_DLNA_PORT),
+                            &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
+                        );
+                        set_text(
+                            GetDlgItem(hwnd, ID_DEVICE),
+                            if snapshot.dlna_friendly_name.is_empty() {
+                                "No TV configured yet"
+                            } else {
+                                &snapshot.dlna_friendly_name
+                            },
+                        );
+                    }
+                } else if devices.len() == 1 {
+                    // Single device found - apply it directly
+                    let device = &devices[0];
+                    let _ = block_on(cfg.update(|c| {
+                        c.dlna_control_url = device.control_url.clone();
+                        c.dlna_friendly_name = device.friendly_name.clone();
+                        c.dlna_host = device.host.clone();
+                        c.dlna_port = device.port;
+                        c.dlna_last_discovered = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs_f64();
+                    }));
+                    let text = format!("Found: {}", device.friendly_name);
+                    let snapshot = block_on(cfg.get());
+                    unsafe {
+                        let hwnd = hwnd as isize;
+                        set_text(GetDlgItem(hwnd, ID_STATUS), &text);
+                        set_text(GetDlgItem(hwnd, ID_IP), &snapshot.computer_ip);
+                        set_text(GetDlgItem(hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
+                        set_text(
+                            GetDlgItem(hwnd, ID_DLNA_PORT),
+                            &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
+                        );
+                        set_text(
+                            GetDlgItem(hwnd, ID_DEVICE),
+                            if snapshot.dlna_friendly_name.is_empty() {
+                                "No TV configured yet"
+                            } else {
+                                &snapshot.dlna_friendly_name
+                            },
+                        );
+                    }
                 } else {
-                    &snapshot.dlna_friendly_name
-                },
-            );
-            // The two play-proxy modes become available as soon as a renderer
-            // is known (they were created hidden on a fresh install).
-            if !snapshot.dlna_friendly_name.is_empty() || !snapshot.dlna_control_url.is_empty() {
-                ShowWindow(GetDlgItem(hwnd, ID_KEEP_ALIVE), SW_SHOW);
-                ShowWindow(GetDlgItem(hwnd, ID_TRANSCODE_H265), SW_SHOW);
-                set_checked(hwnd, ID_KEEP_ALIVE, snapshot.keep_alive_playback);
-                set_checked(hwnd, ID_TRANSCODE_H265, snapshot.transcode_h265);
+                    // Multiple devices found - show selection window
+                    let text = format!("Found {} TV devices", devices.len());
+                    let snapshot = block_on(cfg.get());
+                    unsafe {
+                        let hwnd = hwnd as isize;
+                        set_text(GetDlgItem(hwnd, ID_STATUS), &text);
+                        set_text(GetDlgItem(hwnd, ID_IP), &snapshot.computer_ip);
+                        set_text(GetDlgItem(hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
+                        set_text(
+                            GetDlgItem(hwnd, ID_DLNA_PORT),
+                            &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
+                        );
+                        set_text(
+                            GetDlgItem(hwnd, ID_DEVICE),
+                            if snapshot.dlna_friendly_name.is_empty() {
+                                "No TV configured yet"
+                            } else {
+                                &snapshot.dlna_friendly_name
+                            },
+                        );
+                        // Show TV selection window
+                        show_tv_selection_window(hwnd, cfg.clone(), devices);
+                    }
+                }
+            }
+            Err(e) => {
+                let text = format!("Error: {}", e);
+                let snapshot = block_on(cfg.get());
+                unsafe {
+                    let hwnd = hwnd as isize;
+                    set_text(GetDlgItem(hwnd, ID_STATUS), &text);
+                    set_text(GetDlgItem(hwnd, ID_IP), &snapshot.computer_ip);
+                    set_text(GetDlgItem(hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
+                    set_text(
+                        GetDlgItem(hwnd, ID_DLNA_PORT),
+                        &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
+                    );
+                    set_text(
+                        GetDlgItem(hwnd, ID_DEVICE),
+                        if snapshot.dlna_friendly_name.is_empty() {
+                            "No TV configured yet"
+                        } else {
+                            &snapshot.dlna_friendly_name
+                        },
+                    );
+                }
+            }
+        }
+
+        // Show/hide play-proxy checkboxes based on whether a TV is configured.
+        let snapshot = block_on(cfg.get());
+        let show_boxes = !snapshot.dlna_friendly_name.is_empty();
+        unsafe {
+            let ka = KEEP_ALIVE_HWND.load(Ordering::SeqCst);
+            if ka != 0 {
+                ShowWindow(ka, if show_boxes { SW_SHOW } else { SW_HIDE });
             }
         }
     });
+}
+
+// TV Selection Window
+unsafe fn show_tv_selection_window(parent_hwnd: isize, _cfg: ConfigManager, devices: Vec<DiscoveredDevice>) {
+    init_dpi_awareness();
+    let dpi = GetDpiForSystem();
+    DPI.store(if dpi >= 96 { dpi } else { 96 }, Ordering::Relaxed);
+
+    let class_name = to_wide("StreamToPlayerTVSelect");
+    let h_instance = GetModuleHandleW(std::ptr::null());
+
+    let wnd_class = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfn_wnd_proc: tv_selection_window_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance,
+        h_icon: 0,
+        h_cursor: LoadCursorW(0, IDC_ARROW),
+        h_br_background: BRUSH_BODY.load(Ordering::SeqCst),
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+        h_icon_sm: 0,
+    };
+    RegisterClassExW(&wnd_class);
+
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+
+    const SEL_CLIENT_W: i32 = 500;
+    const SEL_CLIENT_H: i32 = 400;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale(SEL_CLIENT_W),
+        bottom: scale(SEL_CLIENT_H),
+    };
+    AdjustWindowRectEx(&mut rect, style, 0, 0);
+    let win_w = rect.right - rect.left;
+    let win_h = rect.bottom - rect.top;
+
+    // Center on parent window
+    let mut parent_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(parent_hwnd, &mut parent_rect);
+    let x = parent_rect.left + (parent_rect.right - parent_rect.left - win_w) / 2;
+    let y = parent_rect.top + (parent_rect.bottom - parent_rect.top - win_h) / 2;
+
+    let title = to_wide("Select TV Device");
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        style,
+        x,
+        y,
+        win_w,
+        win_h,
+        parent_hwnd,
+        0,
+        h_instance,
+        std::ptr::null_mut(),
+    );
+    if hwnd == 0 {
+        return;
+    }
+
+    // Store devices in window user data
+    let devices_box = Box::new(devices);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(devices_box) as isize);
+
+    let font = make_font(9, false);
+    let font_semibold = make_font(9, true);
+
+    let s = scale;
+    
+    // List box for devices
+    let list_box = control(
+        hwnd, "LISTBOX", "", ID_TV_LIST,
+        s(20), s(20), s(460), s(300),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_BORDER | LBS_NOTIFY,
+        font,
+    );
+
+    // Add devices to list
+    let devices_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Vec<DiscoveredDevice>;
+    if !devices_ptr.is_null() {
+        let devices = unsafe { &*devices_ptr };
+        for (i, device) in devices.iter().enumerate() {
+            let display = if device.friendly_name.is_empty() {
+                format!("{} ({}:{})", device.location_url, device.host, device.port.unwrap_or(0))
+            } else {
+                format!("{} ({}:{})", device.friendly_name, device.host, device.port.unwrap_or(0))
+            };
+            let wide = to_wide(&display);
+            SendMessageW(list_box, LB_ADDSTRING, i as usize, wide.as_ptr() as isize);
+        }
+    }
+
+    // Buttons
+    button(hwnd, "Select", ID_TV_SELECT, s(20), s(330), s(100), s(BTN_H), font_semibold);
+    button(hwnd, "Cancel", ID_TV_CANCEL, s(380), s(330), s(100), s(BTN_H), font);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+}
+
+const GWLP_USERDATA: i32 = -21;
+
+// TV Selection Window Procedure
+unsafe extern "system" fn tv_selection_window_proc(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as i32;
+            let code = (w_param >> 16) as u32;
+
+            match id {
+                ID_TV_SELECT => {
+                    if code == 0x0001 { // LBN_DBLCLK
+                        // Double-click on list item - select it
+                        select_tv_device(hwnd);
+                    } else {
+                        // Button clicked
+                        select_tv_device(hwnd);
+                    }
+                }
+                ID_TV_CANCEL | IDCANCEL => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            // Clean up devices vector
+            let devices_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Vec<DiscoveredDevice>;
+            if !devices_ptr.is_null() {
+                let _ = Box::from_raw(devices_ptr);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe fn select_tv_device(hwnd: isize) {
+    let list_box = GetDlgItem(hwnd, ID_TV_LIST);
+    let sel = SendMessageW(list_box, 0x0188, 0, 0) as usize; // LB_GETCURSEL
+    if sel == usize::MAX {
+        return; // No selection
+    }
+
+    let devices_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Vec<DiscoveredDevice>;
+    if devices_ptr.is_null() {
+        return;
+    }
+    let devices = &*devices_ptr;
+    if sel >= devices.len() {
+        return;
+    }
+
+    let device = &devices[sel];
+    
+    // Get the config manager from the parent window
+    if let Some(cfg) = SETTINGS_CFG.lock().unwrap().clone() {
+        let _ = block_on(cfg.update(|c| {
+            c.dlna_control_url = device.control_url.clone();
+            c.dlna_friendly_name = device.friendly_name.clone();
+            c.dlna_host = device.host.clone();
+            c.dlna_port = device.port;
+            c.dlna_last_discovered = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+        }));
+        
+        // Update parent window UI
+        let parent_hwnd = GetParent(hwnd);
+        if parent_hwnd != 0 {
+            let snapshot = block_on(cfg.get());
+            unsafe {
+                set_text(GetDlgItem(parent_hwnd, ID_DEVICE), &snapshot.dlna_friendly_name);
+                set_text(GetDlgItem(parent_hwnd, ID_STATUS), &format!("Selected: {}", device.friendly_name));
+                set_text(GetDlgItem(parent_hwnd, ID_DLNA_HOST), &snapshot.dlna_host);
+                set_text(
+                    GetDlgItem(parent_hwnd, ID_DLNA_PORT),
+                    &snapshot.dlna_port.map(|p| p.to_string()).unwrap_or_default(),
+                );
+            }
+        }
+    }
+
+    DestroyWindow(hwnd);
 }

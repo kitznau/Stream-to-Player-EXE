@@ -9,22 +9,15 @@
 //!   rewrites child M3U8 URLs to route back through the proxy, and streams media segments
 //!   chunk-by-chunk to the TV.
 //! - Implements real-time bandwidth metering over a 3-second sliding window.
-//!
-//! RAM Buffer (slow-connection mode):
-//! - When `hls_buffer_secs > 0`, the proxy pre-fetches upcoming HLS segments into RAM.
-//! - After every M3U8 playlist response, it schedules a background task that downloads
-//!   the next N segments (enough to cover `hls_buffer_secs` of playback) in parallel.
-//! - Segment hits are served instantly from an in-memory LRU-style cache keyed by URL.
-//! - The cache is bounded: segments older than the last playlist refresh are evicted
-//!   to keep peak RSS reasonable (typically < 50 MB for a 10-second HD buffer).
 
 use crate::dlna::is_dlna_available;
 use bytes::Bytes;
-use http_body_util::combinators::BoxBody;
+use form_urlencoded;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::http1;
+use http_body_util::combinators::BoxBody;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -33,57 +26,13 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, LazyLock};
+use std::io::SeekFrom;
 use std::time::{Duration, Instant};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Mutex, RwLock};
-
-// ── Segment RAM cache ──────────────────────────────────────────────────────
-//
-// A simple generation-based cache: each playlist refresh bumps `generation`.
-// Entries from old generations are evicted lazily when the cache is queried,
-// keeping memory bounded without a background GC task.
-
-/// One cached HLS segment: its raw bytes and the playlist generation it belongs to.
-#[derive(Clone)]
-struct CachedSegment {
-    data: Bytes,
-    generation: u64, // matches SegmentCache::generation at insertion time
-}
-
-/// In-memory segment store shared between the prefetch task and request handlers.
-struct SegmentCache {
-    entries: HashMap<String, CachedSegment>,
-    generation: u64,
-}
-
-impl SegmentCache {
-    fn new() -> Self {
-        Self { entries: HashMap::new(), generation: 0 }
-    }
-
-    /// Bump generation so stale entries from the previous playlist are ignored.
-    fn next_generation(&mut self) {
-        self.generation += 1;
-        // Evict all entries from previous generations to free RAM promptly.
-        let cur = self.generation;
-        self.entries.retain(|_, v| v.generation == cur);
-    }
-
-    /// Store a fetched segment under the current generation.
-    fn insert(&mut self, url: String, data: Bytes) {
-        self.entries.insert(url, CachedSegment { data, generation: self.generation });
-    }
-
-    /// Return cached bytes only if they belong to the current generation.
-    fn get(&self, url: &str) -> Option<Bytes> {
-        self.entries
-            .get(url)
-            .filter(|e| e.generation == self.generation)
-            .map(|e| e.data.clone())
-    }
-}
 
 static URI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).unwrap());
 static SUB_DEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bDEFAULT=\w+").unwrap());
@@ -102,57 +51,6 @@ pub fn resolve_abs_url(url: &str, base: &str) -> String {
     url.to_string()
 }
 
-/// Rewrites the ffmpeg-generated playlist so every segment is fetched through
-/// this proxy (and therefore counted in the transfer statistics).
-fn rewrite_h265_playlist(text: &str, base_url: &str) -> String {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let s = line.trim();
-        if s.is_empty() {
-            out.push(String::new());
-        } else if s.starts_with('#') {
-            if s.contains("URI=\"") {
-                let rewritten = URI_RE
-                    .replace_all(line, |caps: &regex::Captures| {
-                        let uri = &caps[1];
-                        if uri.starts_with("http://")
-                            || uri.starts_with("https://")
-                            || uri.starts_with("data:")
-                        {
-                            format!(r#"URI="{}""#, uri)
-                        } else {
-                            format!(r#"URI="{}{}""#, base_url, uri)
-                        }
-                    })
-                    .to_string();
-                out.push(rewritten);
-            } else {
-                out.push(line.to_string());
-            }
-        } else if s.starts_with("http://") || s.starts_with("https://") {
-            out.push(line.to_string());
-        } else {
-            out.push(format!("{}{}", base_url, s));
-        }
-    }
-    out.join("\n")
-}
-
-/// Short collision-resistant token used to namespace a transcode session.
-fn unique_token() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!(
-        "{:x}{:x}",
-        stamp,
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
 /// Statistics snapshot returned to the browser extension overlay.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProxyStats {
@@ -161,18 +59,6 @@ pub struct ProxyStats {
     pub active_connections: usize,
     pub speed_bps: u64,
     pub elapsed: u64,
-}
-
-/// A whole-stream H.265 transcode session.
-///
-/// ffmpeg reads the upstream HLS stream at native speed (`-re`) and writes a
-/// fresh HEVC/MPEG-TS HLS playlist into a temporary directory. The proxy serves
-/// those files to the TV, so the renderer never has to decode the original
-/// codec (and the LAN only carries the smaller HEVC bitrate).
-struct H265Session {
-    token: String,
-    dir: PathBuf,
-    child: Child,
 }
 
 struct ProxyState {
@@ -187,32 +73,10 @@ struct ProxyState {
     active_connections: usize,
     speed_buf: Vec<(Instant, usize)>,
     started_at: Instant,
-    /// RAM buffer depth in seconds (0 = disabled). Clamped to 5–10 s when non-zero.
-    buffer_secs: u8,
-    /// In-memory cache for pre-fetched HLS segments.
-    seg_cache: SegmentCache,
-    /// Reuse one pooled client so keep-alive sessions stay warm.
-    client: reqwest::Client,
-    /// Play-proxy mode: keep the upstream session alive while casting.
-    keep_alive: bool,
-    /// Play-proxy mode: serve an ffmpeg-generated H.265 variant.
-    transcode_h265: bool,
-    /// Active H.265 transcode, if any.
-    h265: Option<H265Session>,
-}
-
-fn build_upstream_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(120))
-        .pool_max_idle_per_host(16)
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl ProxyState {
-    fn new(computer_ip: String, port: u16, buffer_secs: u8) -> Self {
+    fn new(computer_ip: String, port: u16) -> Self {
         Self {
             computer_ip,
             port,
@@ -225,38 +89,12 @@ impl ProxyState {
             active_connections: 0,
             speed_buf: Vec::new(),
             started_at: Instant::now(),
-            buffer_secs,
-            seg_cache: SegmentCache::new(),
-            client: build_upstream_client(),
-            keep_alive: false,
-            transcode_h265: false,
-            h265: None,
         }
     }
 
     fn prx_url(&self, raw_url: &str) -> String {
         let encoded: String = form_urlencoded::byte_serialize(raw_url.as_bytes()).collect();
         format!("http://{}:{}/proxy?url={}", self.computer_ip, self.port, encoded)
-    }
-
-    /// URL the TV should open for the current session.
-    fn session_entry_url(&self, raw_url: &str) -> String {
-        if let Some(h) = &self.h265 {
-            return format!(
-                "http://{}:{}/h265/{}/index.m3u8",
-                self.computer_ip, self.port, h.token
-            );
-        }
-        self.prx_url(raw_url)
-    }
-
-    /// Kills the transcode process (if any) and removes its temporary files.
-    fn stop_h265(&mut self) {
-        if let Some(mut session) = self.h265.take() {
-            let _ = session.child.kill();
-            let _ = session.child.wait();
-            let _ = std::fs::remove_dir_all(&session.dir);
-        }
     }
 
     fn record_transfer(&mut self, bytes: usize) {
@@ -291,6 +129,7 @@ impl ProxyState {
 pub struct HlsProxy {
     state: Arc<RwLock<ProxyState>>,
     stop_tx: Arc<Mutex<Option<broadcast::Sender<()>>>>,
+    remote: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Process-wide mirror of `is_running()` for synchronous callers (tray menu).
@@ -315,33 +154,6 @@ pub fn is_proxy_running() -> bool {
 /// True while a proxy session is active (drives `getProxyStats` success).
 pub fn proxy_session_active() -> bool {
     PROXY_SESSION.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// True when the installed ffmpeg build can encode H.265/HEVC.
-///
-/// Checked once and cached: the settings checkbox is only offered when this is
-/// true, and `startHLSProxy` falls back to the transparent proxy otherwise.
-pub fn h265_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let Some(ffmpeg) = crate::mkv_remux::find_ffmpeg() else {
-            return false;
-        };
-        let mut cmd = Command::new(ffmpeg);
-        cmd.arg("-hide_banner").arg("-encoders");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-                text.contains("libx265") || text.contains(" hevc ")
-            }
-            Err(_) => false,
-        }
-    })
 }
 
 /// Global atomic flag caching whether a VPN interface is active.
@@ -405,34 +217,6 @@ fn text_response(status: StatusCode, text: &'static str) -> Response<BoxBody<Byt
         .unwrap()
 }
 
-/// HTTP `/echo` and background server listening on 0.0.0.0:8085
-///
-/// Binds 0.0.0.0:8085 so that both localhost (127.0.0.1) and LAN clients
-/// (e.g. Android phone over Wi-Fi) can probe /echo and stream media.
-pub async fn start_echo_server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(("0.0.0.0", 8085)).await?;
-    PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let io = TokioIo::new(stream);
-            tokio::spawn(async move {
-                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    if req.uri().path() == "/echo" {
-                        Ok::<_, Infallible>(echo_response())
-                    } else {
-                        Ok::<_, Infallible>(text_response(StatusCode::NOT_FOUND, "Not Found"))
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(io, service).await;
-            });
-        }
-    });
-    Ok(())
-}
-
 /// True when the configured address cannot host a LAN proxy (single listener case).
 pub fn is_loopback_ip(ip: &str) -> bool {
     let ip = ip.trim();
@@ -440,237 +224,89 @@ pub fn is_loopback_ip(ip: &str) -> bool {
 }
 
 impl HlsProxy {
-    pub fn new(computer_ip: String, port: u16, buffer_secs: u8) -> Self {
-        // Clamp buffer depth to the allowed 5–10 s range (0 means disabled).
-        let clamped = if buffer_secs == 0 { 0 } else { buffer_secs.clamp(5, 10) };
+    pub fn new(computer_ip: String, port: u16) -> Self {
         Self {
-            state: Arc::new(RwLock::new(ProxyState::new(computer_ip, port, clamped))),
+            state: Arc::new(RwLock::new(ProxyState::new(computer_ip, port))),
             stop_tx: Arc::new(Mutex::new(None)),
+            remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     pub async fn is_running(&self) -> bool {
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         self.stop_tx.lock().await.is_some()
     }
 
     pub async fn url_for(&self, raw_url: &str) -> String {
-        self.state.read().await.session_entry_url(raw_url)
-    }
-
-    /// Applies the two play-proxy modes read from config when a cast starts.
-    pub async fn set_modes(&self, keep_alive: bool, transcode_h265: bool) {
-        let mut st = self.state.write().await;
-        st.keep_alive = keep_alive;
-        st.transcode_h265 = transcode_h265;
-        // Leaving transcode mode should tear down a running ffmpeg immediately.
-        if !transcode_h265 {
-            st.stop_h265();
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            let encoded: String = form_urlencoded::byte_serialize(raw_url.as_bytes()).collect();
+            let computer_ip = self.state.read().await.computer_ip.clone();
+            return format!("http://{}:8085/proxy?url={}", computer_ip, encoded);
         }
+        self.state.read().await.prx_url(raw_url)
     }
 
     pub async fn get_stats(&self) -> ProxyStats {
         self.state.write().await.get_stats()
     }
 
-    /// Updates the RAM buffer depth at runtime (called when settings change).
-    /// Pass 0 to disable buffering entirely.
-    pub async fn set_buffer_secs(&self, secs: u8) {
-        let clamped = if secs == 0 { 0 } else { secs.clamp(5, 10) };
-        self.state.write().await.buffer_secs = clamped;
-    }
-
     /// Configures a new streaming session, pre-fetching the master playlist and selecting the best quality.
     pub async fn new_session(&self, url: &str, headers: Option<HashMap<String, String>>) {
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            // Send session setup to primary instance via HTTP
+            let computer_ip = self.state.read().await.computer_ip.clone();
+            let client = reqwest::Client::new();
+            let mut body = serde_json::json!({ "url": url });
+            if let Some(h) = &headers {
+                body["headers"] = serde_json::to_value(h).unwrap_or_default();
+            }
+            let _ = client
+                .post(&format!("http://{}:8085/start_session", computer_ip))
+                .json(&body)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            // Update local state
+            {
+                let mut st = self.state.write().await;
+                st.session_url = Some(url.to_string());
+                st.session_headers = headers.clone().unwrap_or_default();
+            }
+            crate::hls_proxy::set_proxy_session(true);
+            return;
+        }
+
         let hdrs = headers.unwrap_or_default();
-        let (client, transcode) = {
-            let mut st = self.state.write().await;
-            st.stop_h265();
-            st.session_url = Some(url.to_string());
-            st.session_headers = hdrs.clone();
-            st.bytes_sent = 0;
-            st.requests = 0;
-            st.active_connections = 0;
-            st.speed_buf.clear();
-            st.started_at = Instant::now();
-            st.selected_variant = None;
-            st.master_text = None;
-            // Reset segment RAM cache for the new session.
-            st.seg_cache = SegmentCache::new();
-            (st.client.clone(), st.transcode_h265)
-        };
+        let mut st = self.state.write().await;
+        st.session_url = Some(url.to_string());
+        st.session_headers = hdrs.clone();
+        st.bytes_sent = 0;
+        st.requests = 0;
+        st.active_connections = 0;
+        st.speed_buf.clear();
+        st.started_at = Instant::now();
+        st.selected_variant = None;
+        st.master_text = None;
 
-        let mut transcoding = false;
-        if transcode {
-            // Pick the highest-quality variant ourselves. ffmpeg's HLS demuxer
-            // exposes every variant as a separate stream, so `-map 0:v:0` would
-            // otherwise select the first (usually lowest-bitrate) rendition.
-            let target = match Self::select_best_variant(&client, url, &hdrs).await {
-                Ok((Some(best), _)) => best,
-                _ => url.to_string(),
-            };
-            match Self::start_h265(&target, &hdrs) {
-                Ok(session) => {
-                    self.state.write().await.h265 = Some(session);
-                    transcoding = true;
-                }
-                Err(e) => {
-                    // Never break playback because transcoding is unavailable:
-                    // fall back to the transparent proxy path.
-                    eprintln!("[H265] Transcode unavailable, using direct proxy: {}", e);
-                }
-            }
+        // Fetch master playlist once to extract optimal variant stream
+        drop(st);
+        if let Ok((best_variant, master_text)) = Self::select_best_variant(url, &hdrs).await {
+            let mut st2 = self.state.write().await;
+            st2.selected_variant = best_variant;
+            st2.master_text = Some(master_text);
         }
-
-        // Fetch master playlist once to extract optimal variant stream. This is
-        // unnecessary when ffmpeg is already transcoding the master itself.
-        if !transcoding {
-            if let Ok((best_variant, master_text)) =
-                Self::select_best_variant(&client, url, &hdrs).await
-            {
-                let mut st2 = self.state.write().await;
-                st2.selected_variant = best_variant;
-                st2.master_text = Some(master_text);
-            }
-        }
-
-        if self.state.read().await.keep_alive {
-            Self::spawn_keep_alive(self.state.clone(), url.to_string());
-        }
-    }
-
-    /// Background ping that keeps an upstream playback session from expiring.
-    fn spawn_keep_alive(state: Arc<RwLock<ProxyState>>, session_url: String) {
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                let (client, headers, active, target) = {
-                    let st = state.read().await;
-                    (
-                        st.client.clone(),
-                        st.session_headers.clone(),
-                        st.keep_alive
-                            && st.session_url.as_deref() == Some(session_url.as_str()),
-                        st.selected_variant
-                            .clone()
-                            .unwrap_or_else(|| session_url.clone()),
-                    )
-                };
-                if !active {
-                    break;
-                }
-
-                let mut req = client
-                    .get(&target)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0)")
-                    .header("Accept-Encoding", "identity");
-                for (k, v) in &headers {
-                    if let (Ok(h_name), Ok(h_val)) = (
-                        k.parse::<reqwest::header::HeaderName>(),
-                        v.parse::<reqwest::header::HeaderValue>(),
-                    ) {
-                        req = req.header(h_name, h_val);
-                    }
-                }
-                // Drop the body immediately; the request itself is the keep-alive.
-                let _ = req.send().await;
-            }
-        });
-    }
-
-    /// Spawns ffmpeg to convert the whole upstream stream into HEVC HLS.
-    fn start_h265(
-        url: &str,
-        headers: &HashMap<String, String>,
-    ) -> Result<H265Session, String> {
-        let ffmpeg = crate::mkv_remux::find_ffmpeg()
-            .ok_or_else(|| "ffmpeg not found".to_string())?;
-
-        let token = format!("{}_{}", std::process::id(), unique_token());
-        let dir = std::env::temp_dir().join(format!("stp_h265_{}", token));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {}", e))?;
-        let log_path = dir.join("ffmpeg.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| format!("log: {}", e))?;
-
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-nostdin");
-
-        let mut hdr = String::new();
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("connection")
-                || k.eq_ignore_ascii_case("host")
-                || k.eq_ignore_ascii_case("content-length")
-            {
-                continue;
-            }
-            hdr.push_str(k);
-            hdr.push_str(": ");
-            hdr.push_str(v);
-            hdr.push_str("\r\n");
-        }
-        if !hdr.is_empty() {
-            cmd.arg("-headers").arg(hdr);
-        }
-
-        cmd.arg("-re")
-            .arg("-i")
-            .arg(url)
-            .arg("-map")
-            .arg("0:v:0?")
-            .arg("-map")
-            .arg("0:a:0?")
-            .arg("-c:v")
-            .arg("libx265")
-            .arg("-preset")
-            .arg("ultrafast")
-            .arg("-crf")
-            .arg("26")
-            .arg("-pix_fmt")
-            .arg("yuv420p")
-            .arg("-force_key_frames")
-            .arg("expr:gte(t,n_forced*4)")
-            .arg("-x265-params")
-            .arg("log-level=error")
-            .arg("-c:a")
-            .arg("aac")
-            .arg("-b:a")
-            .arg("128k")
-            .arg("-ac")
-            .arg("2")
-            .arg("-sn")
-            .arg("-dn")
-            .arg("-f")
-            .arg("hls")
-            .arg("-hls_time")
-            .arg("4")
-            .arg("-hls_list_size")
-            .arg("0")
-            .arg("-hls_flags")
-            .arg("independent_segments")
-            .arg("-hls_segment_filename")
-            .arg(dir.join("seg_%05d.ts"))
-            .arg(dir.join("index.m3u8"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-
-        let child = cmd.spawn().map_err(|e| format!("spawn: {}", e))?;
-        Ok(H265Session { token, dir, child })
     }
 
     async fn select_best_variant(
-        client: &reqwest::Client,
         master_url: &str,
         headers: &HashMap<String, String>,
     ) -> Result<(Option<String>, String), Box<dyn std::error::Error + Send + Sync>> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+
         let mut req = client.get(master_url);
         req = req.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0)");
         req = req.header("Accept-Encoding", "identity");
@@ -828,7 +464,7 @@ impl HlsProxy {
     /// Starts the asynchronous HTTP proxy server on the configured LAN address.
     ///
     /// Binding the configured `computer_ip` (not `0.0.0.0`) mirrors the Python
-    /// build and is what lets a browser-spawned host start the proxy while the
+/// build and is what lets a browser-spawned host start the proxy while the
     /// tray instance already holds `127.0.0.1:8085` for `/echo`: Windows allows
     /// a specific-address bind next to a loopback-only listener, not next to a
     /// wildcard one.
@@ -838,49 +474,71 @@ impl HlsProxy {
             return Ok(());
         }
 
-        let (port, ip) = {
+        let (port, _computer_ip) = {
             let st = self.state.read().await;
             (st.port, st.computer_ip.clone())
         };
-        let bind_ip = if ip.trim().is_empty() || ip.trim() == "0.0.0.0" {
-            "0.0.0.0".to_string()
-        } else {
-            ip.trim().to_string()
-        };
-        let addr: SocketAddr = format!("{}:{}", bind_ip, port)
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
-        let listener = TcpListener::bind(addr).await?;
 
-        let (tx, mut rx) = broadcast::channel(1);
-        *lock = Some(tx);
-        PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Try to bind to the configured port
+        let addr: SocketAddr = format!("0.0.0.0:{}", port).parse().unwrap();
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let (tx, mut rx) = broadcast::channel(1);
+                *lock = Some(tx);
+                PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        let this = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    accept_res = listener.accept() => {
-                        if let Ok((stream, _)) = accept_res {
-                            let io = TokioIo::new(stream);
-                            let proxy_clone = this.clone();
-                            tokio::spawn(async move {
-                                let service = service_fn(move |req| {
-                                    let p = proxy_clone.clone();
-                                    async move { p.handle_request(req).await }
-                                });
-                                let _ = http1::Builder::new().serve_connection(io, service).await;
-                            });
+                let this = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            accept_res = listener.accept() => {
+                                if let Ok((stream, _)) = accept_res {
+                                    let io = TokioIo::new(stream);
+                                    let proxy_clone = this.clone();
+                                    tokio::spawn(async move {
+                                        let service = service_fn(move |req| {
+                                            let p = proxy_clone.clone();
+                                            async move { p.handle_request(req).await }
+                                        });
+                                        let _ = http1::Builder::new().serve_connection(io, service).await;
+                                    });
+                                }
+                            }
+                            _ = rx.recv() => {
+                                break;
+                            }
                         }
                     }
-                    _ = rx.recv() => {
-                        break;
+                });
+
+                Ok(())
+            }
+            Err(_) => {
+                // Port is in use - check if primary instance is running
+                let echo_url = format!("http://127.0.0.1:{}/echo", port);
+                let available = reqwest::Client::new()
+                    .get(&echo_url)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+
+                if available {
+                    // Primary instance is running on this port - use remote mode
+                    self.remote.store(true, std::sync::atomic::Ordering::Relaxed);
+                    // Update port to primary's port (8085)
+                    {
+                        let mut st = self.state.write().await;
+                        st.port = 8085;
                     }
+                    PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                } else {
+                    Err(format!("Failed to bind to port {} and no primary instance found", port).into())
                 }
             }
-        });
-
-        Ok(())
+        }
     }
 
     /// Stops the listener entirely (matches Python's `HLSProxy.stop()`).
@@ -888,6 +546,28 @@ impl HlsProxy {
     /// The short wait lets the accept task drop the socket so a following
     /// `start()` (e.g. the loopback-only `/echo` fallback) can re-bind it.
     pub async fn stop(&self) {
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            // Send stop to primary instance
+            let computer_ip = self.state.read().await.computer_ip.clone();
+            let client = reqwest::Client::new();
+            let _ = client
+                .post(&format!("http://{}:8085/stop_session", computer_ip))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
+            {
+                let mut st = self.state.write().await;
+                st.session_url = None;
+                st.session_headers.clear();
+                st.selected_variant = None;
+                st.master_text = None;
+            }
+            self.remote.store(false, std::sync::atomic::Ordering::Relaxed);
+            PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            set_proxy_session(false);
+            return;
+        }
+
         let mut lock = self.stop_tx.lock().await;
         if let Some(tx) = lock.take() {
             let _ = tx.send(());
@@ -896,7 +576,6 @@ impl HlsProxy {
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
             let mut st = self.state.write().await;
-            st.stop_h265();
             st.session_url = None;
             st.session_headers.clear();
             st.selected_variant = None;
@@ -906,24 +585,115 @@ impl HlsProxy {
         set_proxy_session(false);
     }
 
-    async fn handle_request(
+async fn handle_request(
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
-        let path = req.uri().path();
-
+        let path = req.uri().path().to_string();
+        let method = req.method().clone();
+        let _range_header = req.headers().get("range").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+        
         // 1. Background echo check endpoint: /echo
         if path == "/echo" {
             return Ok(echo_response());
         }
 
-        // 2. H.265 transcode session: /h265/<token>/<file>
-        if let Some(rest) = path.strip_prefix("/h265/") {
-            return Ok(self.serve_h265(rest).await);
+        // 1b. Remote session start endpoint
+        if path == "/start_session" && method == Method::POST {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(_) => {
+                    let resp = Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Full::new(Bytes::from("Failed to read body")).map_err(|e| match e {}).boxed())
+                        .unwrap();
+                    return Ok(resp);
+                }
+            };
+            
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                let url = json.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+                let headers = json.get("headers").cloned();
+                
+                let headers_map = headers.and_then(|h| {
+                    if let serde_json::Value::Object(obj) = h {
+                        let mut map = HashMap::new();
+                        for (k, v) in obj {
+                            if let Some(s) = v.as_str() {
+                                map.insert(k, s.to_string());
+                            }
+                        }
+                        Some(map)
+                    } else {
+                        None
+                    }
+                });
+                
+                let hdrs = headers_map.unwrap_or_default();
+                {
+                    let mut st = self.state.write().await;
+                    st.session_url = Some(url.to_string());
+                    st.session_headers = hdrs.clone();
+                    st.bytes_sent = 0;
+                    st.requests = 0;
+                    st.active_connections = 0;
+                    st.speed_buf.clear();
+                    st.started_at = Instant::now();
+                    st.selected_variant = None;
+                    st.master_text = None;
+                }
+                
+                if let Ok((best_variant, master_text)) = Self::select_best_variant(url, &hdrs).await {
+                    let mut st2 = self.state.write().await;
+                    st2.selected_variant = best_variant;
+                    st2.master_text = Some(master_text);
+                }
+                
+                crate::hls_proxy::set_proxy_session(true);
+                PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                
+                let proxy_url = {
+                    let st = self.state.read().await;
+                    st.prx_url(url)
+                };
+                
+                let resp_body = serde_json::json!({ "success": true, "proxyUrl": proxy_url });
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(resp_body.to_string())).map_err(|e| match e {}).boxed())
+                    .unwrap();
+                return Ok(resp);
+            }
+            
+            let resp = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from("Invalid JSON")).map_err(|e| match e {}).boxed())
+                .unwrap();
+            return Ok(resp);
         }
 
-        // 3. Reverse proxy endpoint: /proxy?url=<target_url>
-        if path != "/proxy" || req.method() != Method::GET {
+        // 1c. Remote session stop endpoint
+        if path == "/stop_session" && method == Method::POST {
+            {
+                let mut st = self.state.write().await;
+                st.session_url = None;
+                st.session_headers.clear();
+                st.selected_variant = None;
+                st.master_text = None;
+            }
+            crate::hls_proxy::set_proxy_session(false);
+            
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from("{\"success\":true}")).map_err(|e| match e {}).boxed())
+                .unwrap();
+            return Ok(resp);
+        }
+
+        // 2. Reverse proxy endpoint: /proxy?url=<target_url>
+        if path != "/proxy" || method != Method::GET {
             return Ok(text_response(StatusCode::NOT_FOUND, "Not Found"));
         }
 
@@ -935,6 +705,7 @@ impl HlsProxy {
         }
 
         let query = req.uri().query().unwrap_or_default();
+        let range_header = req.headers().get("range").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         let mut target_url = None;
         for (k, v) in form_urlencoded::parse(query.as_bytes()) {
             if k == "url" {
@@ -960,7 +731,7 @@ impl HlsProxy {
             st.active_connections += 1;
         }
 
-        let res = self.serve_url(&url).await;
+        let res = self.serve_url(&url, range_header.as_deref()).await;
 
         {
             let mut st = self.state.write().await;
@@ -979,7 +750,7 @@ impl HlsProxy {
         }
     }
 
-    async fn serve_url(&self, url: &str) -> Result<Response<BoxBody<Bytes, Infallible>>, Box<dyn std::error::Error + Send + Sync>> {
+    async fn serve_url(&self, url: &str, range_header: Option<&str>) -> Result<Response<BoxBody<Bytes, Infallible>>, Box<dyn std::error::Error + Send + Sync>> {
         let (session_url, selected_variant, master_text) = {
             let st = self.state.read().await;
             (st.session_url.clone(), st.selected_variant.clone(), st.master_text.clone())
@@ -1006,27 +777,15 @@ impl HlsProxy {
             }
         }
 
-        // ── RAM segment cache hit ─────────────────────────────────────────────
-        // If the segment was pre-fetched, serve it instantly from memory without
-        // any upstream network round-trip, which is exactly what helps slow TVs.
-        {
-            let cached = self.state.read().await.seg_cache.get(url).clone();
-            if let Some(bytes) = cached {
-                self.state.write().await.record_transfer(bytes.len());
-                let resp = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, "video/mp2t")
-                    .header(CONTENT_LENGTH, bytes.len().to_string())
-                    .header(CACHE_CONTROL, "no-cache, no-store")
-                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Full::new(bytes).map_err(|e| match e {}).boxed())?;
-                return Ok(resp);
-            }
+        // Handle file:// URLs - serve local files directly
+        if url.starts_with("file://") {
+            return self.serve_local_file(url, range_header).await;
         }
 
-        // Fetch upstream asset using the shared pooled client so keep-alive
-        // sessions reuse the same TCP connection across playlist/segments.
-        let client = self.state.read().await.client.clone();
+        // Fetch upstream asset
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
 
         let mut req = client.get(url);
         req = req.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0)");
@@ -1058,38 +817,11 @@ impl HlsProxy {
         if is_m3u8 {
             let body_raw = resp.bytes().await?;
             let body_text = String::from_utf8_lossy(&body_raw);
-
-            // Bump generation so stale prefetch entries are evicted before we kick
-            // off a new batch; must happen while holding write lock.
-            {
-                let mut st = self.state.write().await;
-                st.seg_cache.next_generation();
-            }
-
             let st = self.state.read().await;
             let rewritten = Self::rewrite_m3u8(&body_text, url, &st);
-            let buffer_secs = st.buffer_secs;
-            let headers_snap = st.session_headers.clone();
+            let bytes = Bytes::from(rewritten);
             drop(st);
 
-            // ── Kick off async prefetch if RAM buffering is enabled ───────────
-            if buffer_secs > 0 {
-                // Collect raw (absolute) segment URLs from the upstream playlist.
-                let seg_urls = Self::extract_segment_urls(&body_text, url);
-                // Estimate how many segments cover `buffer_secs`.  HLS typically
-                // uses 2–10 s segments; we extract target duration from the manifest
-                // but fall back to 6 s if the tag is absent.
-                let seg_dur = Self::parse_target_duration(&body_text).unwrap_or(6.0);
-                let want = ((buffer_secs as f64 / seg_dur).ceil() as usize).max(1).min(seg_urls.len());
-                let to_prefetch: Vec<String> = seg_urls.into_iter().take(want).collect();
-
-                let state_clone = self.state.clone();
-                tokio::spawn(async move {
-                    Self::prefetch_segments(state_clone, to_prefetch, headers_snap).await;
-                });
-            }
-
-            let bytes = Bytes::from(rewritten);
             self.state.write().await.record_transfer(bytes.len());
 
             let final_resp = Response::builder()
@@ -1134,186 +866,170 @@ impl HlsProxy {
                 builder = builder.header(CONTENT_LENGTH, cl.to_string());
             }
 
-            Ok(builder.body(body.boxed())?)
+            Ok(builder.body(BodyExt::boxed(body))?)
         }
     }
 
-    // ── H.265 transcode serving ────────────────────────────────────────────
-
-    /// Serves the playlist/segments produced by the ffmpeg transcode process.
-    async fn serve_h265(&self, rest: &str) -> Response<BoxBody<Bytes, Infallible>> {
-        let (token, file) = match rest.split_once('/') {
-            Some(parts) => parts,
-            None => return text_response(StatusCode::NOT_FOUND, "Not Found"),
-        };
-        if file.is_empty()
-            || file.contains("..")
-            || file.contains('/')
-            || file.contains('\\')
-        {
-            return text_response(StatusCode::BAD_REQUEST, "Bad Request");
+/// Serves a local file via file:// URL
+    async fn serve_local_file(&self, url: &str, range_header: Option<&str>) -> Result<Response<BoxBody<Bytes, Infallible>>, Box<dyn std::error::Error + Send + Sync>> {
+        // Parse file:// URL to get local path
+        let path_str = url.strip_prefix("file://").unwrap_or(url);
+        // Handle URL encoding
+        let path_str = Self::percent_decode(path_str);
+        let path = PathBuf::from(&path_str);
+        
+        if !path.exists() {
+            let resp = Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from("File not found")).map_err(|e| match e {}).boxed())?;
+            return Ok(resp);
         }
-
-        let (dir, base_url) = {
-            let st = self.state.read().await;
-            match &st.h265 {
-                Some(h) if h.token == token => (
-                    h.dir.clone(),
-                    format!("http://{}:{}/h265/{}/", st.computer_ip, st.port, token),
-                ),
-                _ => {
-                    return text_response(StatusCode::NOT_FOUND, "Transcode session not active")
-                }
-            }
+        
+        let metadata = tokio::fs::metadata(&path).await?;
+        let file_size = metadata.len();
+        
+        // Determine content type based on extension
+        let content_type = match path.extension().and_then(|e| e.to_str()) {
+            Some("m3u8") | Some("m3u") => "application/vnd.apple.mpegurl; charset=utf-8",
+            Some("ts") => "video/mp2t",
+            Some("mp4") | Some("m4v") => "video/mp4",
+            Some("mkv") => "video/x-matroska",
+            Some("avi") => "video/x-msvideo",
+            Some("mov") => "video/quicktime",
+            Some("webm") => "video/webm",
+            _ => "application/octet-stream",
         };
-
-        let target = dir.join(file);
-
-        if file == "index.m3u8" {
-            // ffmpeg publishes the playlist only after the first segment, so the
-            // TV's very first request may arrive a moment too early.
-            for _ in 0..100 {
-                if target.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-
-            let text = match tokio::fs::read_to_string(&target).await {
-                Ok(t) => t,
-                Err(_) => {
-                    let log = tokio::fs::read_to_string(dir.join("ffmpeg.log"))
-                        .await
-                        .unwrap_or_default();
-                    let tail: Vec<&str> = log.lines().rev().take(6).collect();
-                    let tail: Vec<&str> = tail.into_iter().rev().collect();
-                    let body = if tail.is_empty() {
-                        "Transcode not ready".to_string()
-                    } else {
-                        format!("Transcode failed:\n{}", tail.join("\n"))
-                    };
-                    return Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                        .body(
-                            Full::new(Bytes::from(body))
-                                .map_err(|e| match e {})
-                                .boxed(),
-                        )
-                        .unwrap();
-                }
-            };
-
-            let rewritten = rewrite_h265_playlist(&text, &base_url);
+        
+        let is_m3u8 = content_type == "application/vnd.apple.mpegurl; charset=utf-8";
+        
+        if is_m3u8 {
+            // Read and potentially rewrite M3U8 playlist
+            let mut file = File::open(&path).await?;
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).await?;
+            
+            // Rewrite relative URLs in the playlist to go through the proxy
+            let st = self.state.read().await;
+            let rewritten = Self::rewrite_m3u8(&contents, url, &st);
             let bytes = Bytes::from(rewritten);
+            drop(st);
+            
             self.state.write().await.record_transfer(bytes.len());
-
-            return Response::builder()
+            
+            let resp = Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
+                .header(CONTENT_TYPE, content_type)
                 .header(CONTENT_LENGTH, bytes.len().to_string())
                 .header(CACHE_CONTROL, "no-cache, no-store")
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Full::new(bytes).map_err(|e| match e {}).boxed())
-                .unwrap();
-        }
-
-        match tokio::fs::read(&target).await {
-            Ok(bytes) => {
-                self.state.write().await.record_transfer(bytes.len());
-                let ctype = if file.ends_with(".ts") {
-                    "video/mp2t"
-                } else {
-                    "application/octet-stream"
-                };
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, ctype)
-                    .header(CONTENT_LENGTH, bytes.len().to_string())
-                    .header(CACHE_CONTROL, "no-cache, no-store")
-                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Full::new(Bytes::from(bytes)).map_err(|e| match e {}).boxed())
-                    .unwrap()
-            }
-            Err(_) => text_response(StatusCode::NOT_FOUND, "Not Found"),
-        }
-    }
-
-    // ── Prefetch helpers ───────────────────────────────────────────────────
-
-    /// Parses `#EXT-X-TARGETDURATION` from a media playlist.
-    fn parse_target_duration(playlist: &str) -> Option<f64> {
-        for line in playlist.lines() {
-            let s = line.trim();
-            if let Some(rest) = s.strip_prefix("#EXT-X-TARGETDURATION:") {
-                if let Ok(v) = rest.trim().parse::<f64>() {
-                    return Some(v);
-                }
-            }
-        }
-        None
-    }
-
-    /// Collects absolute segment URLs from a media playlist (non-comment, non-empty lines).
-    fn extract_segment_urls(playlist: &str, base_url: &str) -> Vec<String> {
-        let mut urls = Vec::new();
-        for line in playlist.lines() {
-            let s = line.trim();
-            if s.is_empty() || s.starts_with('#') {
-                continue;
-            }
-            urls.push(resolve_abs_url(s, base_url));
-        }
-        urls
-    }
-
-    /// Downloads the given segment URLs in parallel and stores them in the RAM cache.
-    ///
-    /// Each fetch is fire-and-forget: a single segment failure is silently skipped
-    /// (the TV will re-request it via the proxy, which will then fetch it live).
-    async fn prefetch_segments(
-        state: Arc<RwLock<ProxyState>>,
-        urls: Vec<String>,
-        headers: HashMap<String, String>,
-    ) {
-        // Snapshot the generation so we can drop stale results without a lock.
-        let gen = state.read().await.seg_cache.generation;
-
-        // Reuse the session's pooled upstream client.
-        let client = state.read().await.client.clone();
-
-        // Fan out: download all segments concurrently.
-        let mut tasks = Vec::with_capacity(urls.len());
-        for url in urls {
-            let client = client.clone();
-            let headers = headers.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut req = client.get(&url);
-                req = req.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0)");
-                req = req.header("Accept-Encoding", "identity");
-                for (k, v) in &headers {
-                    if let (Ok(h_name), Ok(h_val)) = (
-                        k.parse::<reqwest::header::HeaderName>(),
-                        v.parse::<reqwest::header::HeaderValue>(),
-                    ) {
-                        req = req.header(h_name, h_val);
+                .header("Accept-Ranges", "bytes")
+                .body(Full::new(bytes).map_err(|e| match e {}).boxed())?;
+            Ok(resp)
+        } else {
+            // Handle Range requests for video seeking
+            let range_header_str = range_header;
+            
+            let (start, end) = if let Some(range) = range_header_str {
+                // Parse Range header: "bytes=start-end"
+                if let Some(range_str) = range.strip_prefix("bytes=") {
+                    let parts: Vec<&str> = range_str.split('-').collect();
+                    if parts.len() == 2 {
+                        let start = parts[0].parse::<u64>().unwrap_or(0);
+                        let end = if parts[1].is_empty() {
+                            file_size - 1
+                        } else {
+                            parts[1].parse::<u64>().unwrap_or(file_size - 1).min(file_size - 1)
+                        };
+                        (start, end)
+                    } else {
+                        (0, file_size - 1)
                     }
+                } else {
+                    (0, file_size - 1)
                 }
-                let bytes = req.send().await.ok()?.bytes().await.ok()?;
-                Some((url, bytes))
-            }));
+            } else {
+                (0, file_size - 1)
+            };
+            
+            let content_length = end - start + 1;
+            let status = if range_header.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+            
+            // Stream video file chunk-by-chunk from start position
+            let mut file = File::open(&path).await?;
+            file.seek(SeekFrom::Start(start)).await?;
+            
+            let state_clone = self.state.clone();
+            let bytes_remaining = content_length;
+            let mapped_stream = async_stream::stream! {
+                let mut file = file;
+                let mut bytes_left = bytes_remaining;
+                let mut buffer = vec![0u8; 64 * 1024]; // 64KB chunks
+                loop {
+                    let read_size = (buffer.len() as u64).min(bytes_left) as usize;
+                    if read_size == 0 {
+                        break;
+                    }
+                    let n = match file.read(&mut buffer[..read_size]).await {
+                        Ok(0) => break, // EOF
+                        Ok(n) => n,
+                        Err(e) => {
+                            eprintln!("Error reading file: {}", e);
+                            break;
+                        }
+                    };
+                    let chunk = Bytes::copy_from_slice(&buffer[..n]);
+                    let len = chunk.len();
+                    {
+                        let mut st = state_clone.write().await;
+                        st.record_transfer(len);
+                    }
+                    bytes_left -= len as u64;
+                    yield Ok(Frame::data(chunk));
+                }
+            };
+            
+            let body = StreamBody::new(mapped_stream);
+            let mut builder = Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, HeaderValue::from_str(content_type)?)
+                .header(CACHE_CONTROL, "no-cache, no-store")
+                .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("Accept-Ranges", "bytes")
+                .header(CONTENT_LENGTH, content_length.to_string());
+            
+            if range_header.is_some() {
+                builder = builder.header("Content-Range", format!("bytes {}-{}/{}", start, end, file_size));
+            }
+            
+            Ok(builder.body(BodyExt::boxed(body))?)
         }
+    }
 
-        // Collect results and populate the cache, but only if the session generation
-        // hasn't changed (i.e. the TV hasn't moved to a new playlist yet).
-        for task in tasks {
-            if let Ok(Some((url, data))) = task.await {
-                let mut st = state.write().await;
-                // Guard: drop the result if a newer playlist already bumped the generation.
-                if st.seg_cache.generation == gen {
-                    st.seg_cache.insert(url, data);
+    /// Simple percent-decode for file:// URLs
+    fn percent_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (Self::hex_value(bytes[i + 1]), Self::hex_value(bytes[i + 2])) {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                    continue;
                 }
             }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn hex_value(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
         }
     }
 }

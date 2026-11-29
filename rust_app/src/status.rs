@@ -1,15 +1,15 @@
 //! Cross-process status beacon for the tray menu.
 //!
-//! Educational notes:
-//! - Firefox launches the native messaging host as its own process. When the
-//!   user also started the desktop EXE (autostart / Start menu), the tray icon
-//!   lives in a *different* process from the one that spawns VLC and owns the
-//!   HLS proxy session. A process-local registry therefore cannot answer
-//!   "is the player running?" for the tray.
-//! - A tiny JSON heartbeat in the per-user temp directory bridges the two
-//!   processes. The native host refreshes it every two seconds; the tray treats
-//!   an entry older than six seconds as stale, so a crashed host falls back to
-//!   "idle" instead of a stuck "playing" label.
+//! Firefox launches the native messaging host as its own process. When the
+//! user also starts the desktop EXE (autostart / Start menu), the tray icon
+//! lives in a *different* process from the one that spawns the player and owns
+//! the HLS proxy session. A process-local registry therefore cannot answer
+//! "is the player running?" for the tray.
+//!
+//! A tiny JSON heartbeat in the per-user temp directory bridges the two
+//! processes. The native host refreshes it every two seconds; the tray treats
+//! an entry older than six seconds as stale, so a crashed host falls back to
+//! "idle" instead of a stuck "playing" label.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

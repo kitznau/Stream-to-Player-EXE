@@ -204,35 +204,9 @@ async fn handle_action(
                 return serde_json::json!({ "success": false, "error": "Missing playerPath or streamUrl" });
             }
 
-            // Play-proxy mode (independent from TV cast): route the external
-            // player through the HLS proxy and transcode to H.265 on the fly.
-            let cfg = cfg_mgr.get().await;
-            let mut proxy_url: Option<String> = None;
-            let mut play_url = stream_url.to_string();
-            if cfg.play_transcode_h265 {
-                if !crate::hls_proxy::h265_available() {
-                    return serde_json::json!({
-                        "success": false,
-                        "error": "Play proxy needs ffmpeg with libx265 (install Gyan.FFmpeg)"
-                    });
-                }
-                // Play keeps its own lifecycle: no keep-alive ping, only H.265.
-                proxy.set_modes(false, true).await;
-                if !proxy.is_running().await {
-                    if let Err(e) = proxy.start().await {
-                        return serde_json::json!({ "success": false, "error": format!("Failed to start proxy: {}", e) });
-                    }
-                }
-                proxy.new_session(&stream_url, Some(browser_headers.clone())).await;
-                crate::hls_proxy::set_proxy_session(true);
-                let proxied = proxy.url_for(&stream_url).await;
-                proxy_url = Some(proxied.clone());
-                play_url = proxied;
-            }
-
             let is_vlc = player.to_lowercase().contains("vlc.exe");
             let mut cmd = Command::new(player);
-            cmd.arg(&play_url);
+            cmd.arg(stream_url);
 
             if let Some(t) = title {
                 if is_vlc {
@@ -302,19 +276,9 @@ async fn handle_action(
                             let _ = std::fs::remove_dir_all(dir);
                         });
                     }
-                    let mut response = serde_json::json!({ "success": true, "pid": pid });
-                    if let Some(proxied) = proxy_url {
-                        response["proxyUrl"] = serde_json::json!(proxied);
-                    }
-                    response
+                    serde_json::json!({ "success": true, "pid": pid })
                 }
-                Err(e) => {
-                    // Do not leave a transcode session running without a player.
-                    if proxy_url.is_some() {
-                        proxy.stop().await;
-                    }
-                    serde_json::json!({ "success": false, "error": format!("Failed to spawn player: {}", e) })
-                }
+                Err(e) => serde_json::json!({ "success": false, "error": format!("Failed to spawn player: {}", e) }),
             }
         }
 
@@ -432,25 +396,6 @@ async fn handle_action(
             if url.is_empty() {
                 return serde_json::json!({ "success": false, "error": "Missing url" });
             }
-
-            let cfg = cfg_mgr.get().await;
-            if cfg.transcode_h265 && !crate::hls_proxy::h265_available() {
-                return serde_json::json!({
-                    "success": false,
-                    "error": "H.265 mode needs ffmpeg with libx265 (install Gyan.FFmpeg)"
-                });
-            }
-
-            // Optional RAM buffer depth override from the extension (5–10 s, 0 = off).
-            // Falls back to whatever was loaded from config.json at startup.
-            if let Some(buf) = msg.get("bufferSecs").and_then(|v| v.as_u64()) {
-                proxy.set_buffer_secs(buf as u8).await;
-            }
-
-            // Apply the two play-proxy modes from Settings before starting.
-            proxy
-                .set_modes(cfg.keep_alive_playback, cfg.transcode_h265)
-                .await;
 
             if !proxy.is_running().await {
                 if let Err(e) = proxy.start().await {

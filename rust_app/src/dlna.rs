@@ -13,12 +13,23 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+/// Represents a discovered DLNA device
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredDevice {
+    pub friendly_name: String,
+    pub control_url: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub location_url: String,
+}
 
 static SSDP_MULTICAST_ADDR: &str = "239.255.255.250:1900";
 static XML_STATE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -30,6 +41,10 @@ static DLNA_SOAP_LOCK: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mute
 
 /// Global atomic flag caching TV reachability status.
 static DLNA_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Keepalive state for active streaming sessions.
+static KEEPALIVE_STATE: LazyLock<Arc<Mutex<Option<(String, tokio::task::JoinHandle<()>)>>>> = 
+    LazyLock::new(|| Arc::new(Mutex::new(None)));
 
 pub fn is_dlna_available() -> bool {
     DLNA_AVAILABLE.load(Ordering::Relaxed)
@@ -229,20 +244,22 @@ async fn apply_discovered(
         .ok();
 }
 
-/// A MediaRenderer discovered through SSDP (or the saved-host fallback).
-#[derive(Debug, Clone)]
-pub struct DiscoveredDevice {
-    pub name: String,
-    pub control_url: String,
-    pub host: String,
-    pub port: Option<u16>,
+/// Discovers DLNA MediaRenderers on the LAN and updates the configuration with the first found device.
+pub async fn discover_dlna(cfg_mgr: &ConfigManager) -> Result<(bool, String), Box<dyn std::error::Error + Send + Sync>> {
+    let devices = discover_all_dlna(cfg_mgr).await?;
+    
+    if let Some(device) = devices.first() {
+        apply_discovered(cfg_mgr, &device.control_url, &device.friendly_name, &device.host, device.port).await;
+        set_dlna_available(true);
+        return Ok((true, if device.friendly_name.is_empty() { "Device found".to_string() } else { device.friendly_name.clone() }));
+    }
+
+    Ok((false, "DLNA MediaRenderer not found".to_string()))
 }
 
-/// Collects every reachable DLNA MediaRenderer on the LAN.
-///
-/// The result is de-duplicated by AVTransport control URL, because a single
-/// device commonly answers both the MediaRenderer and `ssdp:all` searches.
-async fn collect_renderers(cfg_mgr: &ConfigManager) -> Vec<DiscoveredDevice> {
+/// Discovers all DLNA MediaRenderers on the LAN and returns a list of devices.
+/// Does not automatically apply/save the first device found.
+pub async fn discover_all_dlna(cfg_mgr: &ConfigManager) -> Result<Vec<DiscoveredDevice>, Box<dyn std::error::Error + Send + Sync>> {
     let cfg = cfg_mgr.get().await;
     let local_ip = cfg.computer_ip.clone();
 
@@ -258,37 +275,27 @@ async fn collect_renderers(cfg_mgr: &ConfigManager) -> Vec<DiscoveredDevice> {
         }
         locs
     })
-    .await
-    .unwrap_or_default();
+    .await?;
 
-    let http_client = match reqwest::Client::builder()
+    let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+        .build()?;
 
-    let mut devices: Vec<DiscoveredDevice> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut devices = Vec::new();
 
     for loc in &locations {
         if let Ok(resp) = http_client.get(loc).send().await {
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok((name, ctrl_url)) = parse_device_description(&bytes, loc) {
-                    if !seen.insert(ctrl_url.clone()) {
-                        continue;
-                    }
                     if let Ok(parsed_loc) = reqwest::Url::parse(loc) {
+                        let host = parsed_loc.host_str().unwrap_or_default().to_string();
+                        let port = parsed_loc.port();
                         devices.push(DiscoveredDevice {
-                            name: if name.is_empty() {
-                                "DLNA Renderer".to_string()
-                            } else {
-                                name
-                            },
+                            friendly_name: name,
                             control_url: ctrl_url,
-                            host: parsed_loc.host_str().unwrap_or_default().to_string(),
-                            port: parsed_loc.port(),
+                            host,
+                            port,
+                            location_url: loc.clone(),
                         });
                     }
                 }
@@ -296,32 +303,28 @@ async fn collect_renderers(cfg_mgr: &ConfigManager) -> Vec<DiscoveredDevice> {
         }
     }
 
-    // Fallback: probe the saved host:port directly. SSDP multicast is often
-    // blocked by the Windows firewall, so a device we already know about is
-    // still usable through its description document (matches the Python build).
-    if devices.is_empty() {
-        let (saved_host, saved_port) = {
-            let cfg = cfg_mgr.get().await;
-            (cfg.dlna_host.clone(), cfg.dlna_port)
-        };
-        if !saved_host.is_empty() {
-            if let Some(port) = saved_port {
-                for cpath in ["/", "/desc.xml", "/description.xml", "/device.xml", "/rootDesc.xml"] {
-                    let url = format!("http://{}:{}{}", saved_host, port, cpath);
-                    if let Ok(resp) = http_client.get(&url).send().await {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if let Ok((name, ctrl_url)) = parse_device_description(&bytes, &url) {
+    // Fallback: probe the saved host:port directly
+    let (saved_host, saved_port) = {
+        let cfg = cfg_mgr.get().await;
+        (cfg.dlna_host.clone(), cfg.dlna_port)
+    };
+    if !saved_host.is_empty() {
+        if let Some(port) = saved_port {
+            for cpath in ["/", "/desc.xml", "/description.xml", "/device.xml", "/rootDesc.xml"] {
+                let url = format!("http://{}:{}{}", saved_host, port, cpath);
+                if let Ok(resp) = http_client.get(&url).send().await {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Ok((name, ctrl_url)) = parse_device_description(&bytes, &url) {
+                            // Check if this device is already in the list
+                            let exists = devices.iter().any(|d| d.control_url == ctrl_url);
+                            if !exists {
                                 devices.push(DiscoveredDevice {
-                                    name: if name.is_empty() {
-                                        "DLNA Renderer".to_string()
-                                    } else {
-                                        name
-                                    },
+                                    friendly_name: name,
                                     control_url: ctrl_url,
                                     host: saved_host.clone(),
                                     port: Some(port),
+                                    location_url: url,
                                 });
-                                break;
                             }
                         }
                     }
@@ -330,55 +333,7 @@ async fn collect_renderers(cfg_mgr: &ConfigManager) -> Vec<DiscoveredDevice> {
         }
     }
 
-    devices
-}
-
-/// Discovers DLNA MediaRenderers on the LAN and updates the configuration.
-///
-/// When more than one renderer is found and `interactive` is true, a native
-/// selection window lets the user choose the target device.
-pub async fn discover_dlna(
-    cfg_mgr: &ConfigManager,
-    interactive: bool,
-) -> Result<(bool, String), Box<dyn std::error::Error + Send + Sync>> {
-    let devices = collect_renderers(cfg_mgr).await;
-
-    if devices.is_empty() {
-        return Ok((
-            false,
-            "DLNA MediaRenderer not found (no UPnP devices found - check network/firewall)".to_string(),
-        ));
-    }
-
-    let selected = if devices.len() == 1 {
-        0
-    } else if interactive {
-        let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-        match tokio::task::spawn_blocking(move || crate::chooser::choose_device(&names)).await {
-            Ok(Some(idx)) if idx < devices.len() => idx,
-            Ok(_) => return Ok((false, "TV selection cancelled".to_string())),
-            Err(_) => 0,
-        }
-    } else {
-        // Non-interactive startup discovery: keep the saved renderer if it is
-        // still on the network, otherwise take the first one.
-        let cfg = cfg_mgr.get().await;
-        devices
-            .iter()
-            .position(|d| d.control_url == cfg.dlna_control_url)
-            .unwrap_or(0)
-    };
-
-    let device = &devices[selected];
-    apply_discovered(cfg_mgr, &device.control_url, &device.name, &device.host, device.port).await;
-    set_dlna_available(true);
-
-    let suffix = if devices.len() > 1 {
-        format!(" (chosen from {} renderers)", devices.len())
-    } else {
-        String::new()
-    };
-    Ok((true, format!("{}{}", device.name, suffix)))
+    Ok(devices)
 }
 
 /// Checks whether the configured DLNA device responds to a lightweight GetTransportInfo query.
@@ -444,26 +399,38 @@ pub async fn dlna_cast(cfg_mgr: &ConfigManager, mut cast_url: String, title: &st
 
     // 3. Send Play command
     let play_body = r#"<u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play>"#;
-    match call_soap(&ctrl_url, "Play", play_body, 8).await {
+    let result = match call_soap(&ctrl_url, "Play", play_body, 8).await {
         Ok(_) => serde_json::json!({ "success": true, "castUrl": cast_url }),
         Err(e) => serde_json::json!({ "success": false, "error": format!("Play error: {}", e) }),
+    };
+    
+    // Start keepalive if cast was successful
+    if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        start_keepalive_for_current(cfg_mgr).await;
     }
+    
+    result
 }
 
 /// Stops active DLNA playback.
 pub async fn dlna_stop(cfg_mgr: &ConfigManager) -> serde_json::Value {
     let cfg = cfg_mgr.get().await;
-    let ctrl_url = cfg.dlna_control_url;
+    let ctrl_url = cfg.dlna_control_url.clone();
     if ctrl_url.is_empty() {
         return serde_json::json!({ "success": false, "error": "DLNA TV not found" });
     }
 
     let _guard = DLNA_SOAP_LOCK.lock().await;
     let stop_body = r#"<u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop>"#;
-    match call_soap(&ctrl_url, "Stop", stop_body, 5).await {
+    let result = match call_soap(&ctrl_url, "Stop", stop_body, 5).await {
         Ok(_) => serde_json::json!({ "success": true }),
         Err(e) => serde_json::json!({ "success": false, "error": e.to_string() }),
-    }
+    };
+    
+    // Stop keepalive
+    stop_keepalive_for_current(cfg_mgr).await;
+    
+    result
 }
 
 /// Retrieves the current DLNA player transport state (PLAYING, STOPPED, PAUSED_PLAYBACK, etc.).
@@ -486,6 +453,66 @@ pub async fn dlna_get_transport_state(cfg_mgr: &ConfigManager) -> serde_json::Va
             serde_json::json!({ "success": true, "state": state })
         }
         Err(e) => serde_json::json!({ "success": false, "error": e.to_string(), "state": "UNKNOWN" }),
+    }
+}
+
+/// Starts a keepalive task that periodically checks the transport state of the playing stream.
+/// Returns a handle that can be used to stop the keepalive.
+pub fn start_keepalive(ctrl_url: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            
+            let body = r#"<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo>"#;
+            match call_soap(&ctrl_url, "GetTransportInfo", body, 5).await {
+                Ok(resp) => {
+                    if let Some(caps) = XML_STATE_RE.captures(&resp) {
+                        if let Some(state_match) = caps.get(1) {
+                            let state = state_match.as_str();
+                            // Stop keepalive if stream has ended
+                            if state == "STOPPED" || state == "END_OF_MEDIA" || state == "NO_MEDIA_PRESENT" {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // If we can't reach the device, stop keepalive
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Stops the keepalive task for the given control URL.
+pub async fn stop_keepalive(ctrl_url: &str) {
+    let mut guard = KEEPALIVE_STATE.lock().await;
+    if let Some((url, handle)) = guard.take() {
+        if url == ctrl_url {
+            handle.abort();
+        }
+    }
+}
+
+/// Starts keepalive for the currently configured DLNA device (called after successful cast).
+pub async fn start_keepalive_for_current(cfg_mgr: &ConfigManager) {
+    let cfg = cfg_mgr.get().await;
+    let ctrl_url = cfg.dlna_control_url.clone();
+    if !ctrl_url.is_empty() {
+        let handle = start_keepalive(ctrl_url.clone());
+        let mut guard = KEEPALIVE_STATE.lock().await;
+        *guard = Some((ctrl_url, handle));
+    }
+}
+
+/// Stops keepalive for the currently configured DLNA device.
+pub async fn stop_keepalive_for_current(cfg_mgr: &ConfigManager) {
+    let cfg = cfg_mgr.get().await;
+    let ctrl_url = cfg.dlna_control_url;
+    if !ctrl_url.is_empty() {
+        stop_keepalive(&ctrl_url).await;
     }
 }
 
@@ -525,7 +552,7 @@ pub async fn auto_discover_dlna(cfg_mgr: ConfigManager) {
     }
 
     tokio::spawn(async move {
-        if let Ok((true, info)) = discover_dlna(&cfg_mgr, false).await {
+        if let Ok((true, info)) = discover_dlna(&cfg_mgr).await {
             eprintln!("[DLNA] Discovery: {}", info);
             let cfg = cfg_mgr.get().await;
             if !cfg.dlna_control_url.is_empty() {
