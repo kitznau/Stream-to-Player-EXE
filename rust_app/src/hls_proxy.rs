@@ -135,6 +135,9 @@ pub struct HlsProxy {
 /// Process-wide mirror of `is_running()` for synchronous callers (tray menu).
 static PROXY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Port the listener actually bound, 0 while it is stopped.
+static ACTIVE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 /// True once `startHLSProxy` created a session (Python's `_hls_proxy is not None`).
 ///
 /// The listener itself also serves `/echo`, so it can be up without a session.
@@ -145,23 +148,15 @@ pub fn proxy_active() -> bool {
     PROXY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Convenience alias to check if the HTTP/proxy server is currently running.
-#[allow(dead_code)]
-pub fn is_proxy_running() -> bool {
-    proxy_active()
+/// Port the proxy listener bound (`8085` in practice), if it is up.
+pub fn proxy_port() -> Option<u16> {
+    let port = ACTIVE_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    (port != 0).then_some(port)
 }
 
 /// True while a proxy session is active (drives `getProxyStats` success).
 pub fn proxy_session_active() -> bool {
     PROXY_SESSION.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Global atomic flag caching whether a VPN interface is active.
-static VPN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[allow(dead_code)]
-pub fn is_vpn_active() -> bool {
-    VPN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Probes the network routing table to detect if outbound internet traffic routes through a VPN interface.
@@ -188,7 +183,6 @@ pub fn set_proxy_session(active: bool) {
 fn echo_body() -> Bytes {
     let lan_ip = crate::config::detect_lan_ip();
     let vpn = detect_vpn_active(&lan_ip);
-    VPN_ACTIVE.store(vpn, std::sync::atomic::Ordering::Relaxed);
 
     Bytes::from(
         serde_json::json!({
@@ -486,6 +480,7 @@ impl HlsProxy {
                 let (tx, mut rx) = broadcast::channel(1);
                 *lock = Some(tx);
                 PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                ACTIVE_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
 
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -533,6 +528,7 @@ impl HlsProxy {
                         st.port = 8085;
                     }
                     PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ACTIVE_PORT.store(8085, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 } else {
                     Err(format!("Failed to bind to port {} and no primary instance found", port).into())
@@ -564,6 +560,7 @@ impl HlsProxy {
             }
             self.remote.store(false, std::sync::atomic::Ordering::Relaxed);
             PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            ACTIVE_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
             set_proxy_session(false);
             return;
         }
@@ -582,6 +579,7 @@ impl HlsProxy {
             st.master_text = None;
         }
         PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
         set_proxy_session(false);
     }
 

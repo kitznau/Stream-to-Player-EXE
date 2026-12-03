@@ -384,7 +384,7 @@ async fn handle_action(
         "dlnaCast" => {
             let cast_url = msg.get("castUrl").and_then(|v| v.as_str()).unwrap_or_default();
             let title = msg.get("title").and_then(|v| v.as_str()).unwrap_or("Video");
-            dlna_cast(&cfg_mgr, cast_url.to_string(), title).await
+            dlna_cast(&cfg_mgr, cast_url.to_string(), title, None).await
         }
 
         "dlnaStop" => dlna_stop(&cfg_mgr).await,

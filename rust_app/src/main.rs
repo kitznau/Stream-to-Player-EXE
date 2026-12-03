@@ -14,6 +14,7 @@ mod config;
 mod dlna;
 mod firefox;
 mod hls_proxy;
+mod mediaserver;
 mod mkv_remux;
 mod native_host;
 mod settings;
@@ -22,7 +23,7 @@ mod subtitles;
 mod tray;
 
 use config::{is_video_file, ConfigManager};
-use dlna::{auto_discover_dlna, start_dlna_poller};
+use dlna::{auto_discover_dlna, start_device_cache_refresh, start_dlna_poller};
 use firefox::register_native_host;
 use hls_proxy::HlsProxy;
 use mkv_remux::MkvJobManager;
@@ -123,11 +124,15 @@ async fn start_background_http(_cfg: &config::AppConfig, proxy: &HlsProxy) {
 async fn auto_cast_local_file(
     cfg_mgr: &ConfigManager,
     file_path: &Path,
+    device_override: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cfg = cfg_mgr.get().await;
-    
+    let target = device_override
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.dlna_control_url.clone());
+
     // Check if DLNA is configured
-    if cfg.dlna_control_url.is_empty() {
+    if target.is_empty() {
         eprintln!("[{}] No TV configured. Use 'Find TV' in Settings.", APP_NAME);
         return Ok(());
     }
@@ -139,6 +144,12 @@ async fn auto_cast_local_file(
         return Ok(());
     }
     
+    // Always tear down the previous stream first. Some renderers ignore a new
+    // SetAVTransportURI while the old one is still playing, so the TV must see
+    // an explicit Stop before the new media is announced.
+    let _ = dlna::dlna_stop_target(&target).await;
+    dlna::stop_keepalive_for_target(&target).await;
+
     // Try to start the HLS proxy (will try ports 8085-8094 internally)
     let proxy = HlsProxy::new(lan_ip.clone(), 8085);
     if !proxy.is_running().await {
@@ -164,7 +175,7 @@ async fn auto_cast_local_file(
         .and_then(|s| s.to_str())
         .unwrap_or("Video");
     
-    let result = dlna::dlna_cast(cfg_mgr, proxy_url, title).await;
+    let result = dlna::dlna_cast(cfg_mgr, proxy_url, title, Some(&target)).await;
     
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
         println!("[{}] Started casting '{}' to TV", APP_NAME, title);
@@ -185,6 +196,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Collect command-line arguments (skip the program name)
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `--device "<control URL>"` is emitted by the Explorer "Cast Video" submenu
+    // so a specific TV can be used without changing the saved configuration.
+    let mut device_override: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--device" && index + 1 < args.len() {
+            device_override = Some(args[index + 1].clone());
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    let device_override = device_override.as_deref();
     
     // Check for video file arguments (not starting with --)
     let video_files: Vec<&str> = args.iter()
@@ -209,25 +234,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             start_background_http(&cfg, &proxy).await;
             start_dlna_poller(cfg_mgr.clone());
             auto_discover_dlna(cfg_mgr.clone()).await;
+            // Keep the context-menu device list fresh without user action.
+            start_device_cache_refresh(cfg_mgr.clone());
+            // Share the configured video folders with the LAN.
+            mediaserver::start(cfg_mgr.clone());
         }
         
         // Cast each video file
         for file_path in video_files {
             let path = Path::new(file_path);
             if path.exists() {
-                if let Err(e) = auto_cast_local_file(&cfg_mgr, path).await {
+                if let Err(e) = auto_cast_local_file(&cfg_mgr, path, device_override).await {
                     eprintln!("[{}] Error casting '{}': {}", APP_NAME, file_path, e);
                 }
             } else {
                 eprintln!("[{}] File not found: {}", APP_NAME, file_path);
             }
         }
-        
-        // Keep the process alive to maintain the proxy session
-        // In a real scenario, we'd wait for the stream to finish
-        println!("[{}] Press Ctrl+C to stop casting", APP_NAME);
-        tokio::signal::ctrl_c().await?;
-        return Ok(());
+
+        if !is_primary_instance {
+            // A running instance owns the proxy and keeps the cast alive, so this
+            // helper process (for example the one started by the Explorer context
+            // menu command) can exit immediately.
+            return Ok(());
+        }
+
+        // This process serves the cast, so keep it alive and expose the tray
+        // icon that lets the user stop it.
+        tray::run_tray_thread(
+            APP_NAME.to_string(),
+            APP_VERSION.to_string(),
+            cfg_mgr.clone(),
+        );
+        println!("[{}] Casting — use the tray icon to stop.", APP_NAME);
+        std::future::pending::<()>().await;
     }
 
     // `stream-to-player.exe --settings` opens the configuration window directly
@@ -261,6 +301,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Trigger DLNA background poller and throttled startup discovery
             start_dlna_poller(cfg_mgr.clone());
             auto_discover_dlna(cfg_mgr.clone()).await;
+            start_device_cache_refresh(cfg_mgr.clone());
+            mediaserver::start(cfg_mgr.clone());
 
             // Tray icon lives next to the native messaging loop, exactly like
             // the Python build (native loop thread + tray on the main thread).
@@ -293,6 +335,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         start_dlna_poller(cfg_mgr.clone());
         auto_discover_dlna(cfg_mgr.clone()).await;
+        start_device_cache_refresh(cfg_mgr.clone());
+        mediaserver::start(cfg_mgr.clone());
 
         tray::run_tray_thread(
             APP_NAME.to_string(),

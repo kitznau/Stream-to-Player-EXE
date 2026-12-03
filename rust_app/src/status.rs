@@ -22,6 +22,8 @@ pub struct StatusSnapshot {
     pub players: bool,
     pub proxy_session: bool,
     pub proxy_server: bool,
+    pub dlna: bool,
+    pub remux: bool,
 }
 
 fn status_path() -> PathBuf {
@@ -45,12 +47,16 @@ pub fn start_heartbeat() {
             players: crate::native_host::any_player_running(),
             proxy_session: crate::hls_proxy::proxy_session_active(),
             proxy_server: crate::hls_proxy::proxy_active(),
+            dlna: crate::mediaserver::is_running(),
+            remux: crate::mkv_remux::remux_active(),
         };
         let json = format!(
-            "{{\"players\":{},\"proxy\":{},\"server\":{},\"updated\":{}}}",
+            "{{\"players\":{},\"proxy\":{},\"server\":{},\"dlna\":{},\"remux\":{},\"updated\":{}}}",
             snapshot.players as u8,
             snapshot.proxy_session as u8,
             snapshot.proxy_server as u8,
+            snapshot.dlna as u8,
+            snapshot.remux as u8,
             now_ms()
         );
         let _ = std::fs::write(status_path(), json);
@@ -74,11 +80,7 @@ pub fn snapshot() -> StatusSnapshot {
         players: value.get("players").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
         proxy_session: value.get("proxy").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
         proxy_server: value.get("server").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
+        dlna: value.get("dlna").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
+        remux: value.get("remux").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
     }
-}
-
-/// Removes the beacon (used when the host shuts down cleanly).
-#[allow(dead_code)]
-pub fn clear() {
-    let _ = std::fs::remove_file(status_path());
 }

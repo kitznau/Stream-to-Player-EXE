@@ -1,5 +1,7 @@
 config.json
 Stream-to-Player.exe
+/StpContextMenu.dll
 /rust_app/target/debug
 /rust_app/target/release/build
 /rust_app/target
+/rust_app/context_menu/target

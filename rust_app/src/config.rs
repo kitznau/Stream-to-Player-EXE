@@ -41,6 +41,16 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub keep_alive_playback: bool,
+
+    /// Folders whose video/audio files the DLNA media server shares with
+    /// control points on the LAN (BubbleUPnP, VLC, smart TVs).
+    #[serde(default)]
+    pub media_folders: Vec<String>,
+
+    /// Stable UPnP UDN for the media server device. Generated on first start
+    /// so control points do not see a "new" device after every restart.
+    #[serde(default)]
+    pub media_server_uuid: String,
 }
 
 impl Default for AppConfig {
@@ -54,6 +64,8 @@ impl Default for AppConfig {
             dlna_friendly_name: String::new(),
             dlna_last_discovered: 0.0,
             keep_alive_playback: false,
+            media_folders: Vec::new(),
+            media_server_uuid: String::new(),
         }
     }
 }
@@ -192,6 +204,23 @@ impl ConfigManager {
             cfg.computer_ip = detect_lan_ip();
         }
         Ok(cfg)
+    }
+
+    /// Re-reads the configuration straight from disk, if it is there.
+    ///
+    /// The settings window normally runs inside the tray instance, but the
+    /// browser also launches `--settings` as a separate process while that
+    /// instance is already up — and that second process only writes the file.
+    /// Background workers which must react to an edit right away (the media
+    /// server's folder list) read the file instead of trusting the copy this
+    /// process loaded at startup.
+    pub fn read_from_disk() -> Option<AppConfig> {
+        let path = get_config_path();
+        if path.exists() {
+            Self::read_from_file(&path).ok()
+        } else {
+            None
+        }
     }
 
     /// Obtains a read lock to snapshot current settings.

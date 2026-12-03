@@ -59,6 +59,24 @@ static TEXT_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| Client::new())
 });
 
+/// Remux jobs running in this process. The tray may live elsewhere, so this
+/// value is also published through the status heartbeat.
+static ACTIVE_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+/// True while at least one remux/export job is active.
+pub fn remux_active() -> bool {
+    ACTIVE_JOBS.load(Ordering::Relaxed) > 0
+}
+
+/// Decrements the counter on every exit path (cancel, error, success).
+struct ActiveJobGuard;
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOBS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Locates `ffmpeg.exe` across PATH, local directory, WinGet packages, and standard Program Files.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     // 1. Direct PATH lookup
@@ -609,6 +627,9 @@ pub fn start_mkv_job(
     save_path: Option<String>,
 ) {
     std::thread::spawn(move || {
+        ACTIVE_JOBS.fetch_add(1, Ordering::Relaxed);
+        let _active_guard = ActiveJobGuard;
+
         // 1. Resolve the destination before spending any bandwidth.
         if ask_path {
             *job.phase.lock().unwrap() = "selecting".to_string();
@@ -817,8 +838,6 @@ fn finish_job(job: &Arc<MkvJob>, rc: i32, error: Option<String>) {
 #[derive(Debug, Clone)]
 struct Segment {
     url: String,
-    #[allow(dead_code)]
-    duration: f64,
     range: Option<(u64, u64)>, // (offset, length)
 }
 
@@ -921,7 +940,6 @@ fn parse_media_playlist(text: &str, base_url: &str) -> PlaylistInfo {
 
         segments.push(Segment {
             url,
-            duration: pending_dur,
             range: seg_range,
         });
         total += pending_dur;

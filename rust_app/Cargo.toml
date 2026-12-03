@@ -27,6 +27,9 @@ http-body-util = "0.1"
 # Regular expressions for M3U8 rewriting, SSDP headers, and time parsing
 regex = "1.10"
 
+# Socket options (SO_REUSEADDR + multicast join) for the SSDP listener
+socket2 = "0.6"
+
 # XML parsing for DLNA device descriptions and TTML subtitles
 quick-xml = { version = "0.36", features = ["serialize"] }
 

@@ -116,21 +116,39 @@ pub fn ssdp_search(search_target: &str, local_ip: &str, timeout: Duration) -> Ve
 
     let socket = match UdpSocket::bind(bind_addr) {
         Ok(s) => s,
-        Err(_) => return locations,
+        // The configured IP can be stale after a DHCP change. Falling back to
+        // any interface still lets the replies (which come back to whatever
+        // local port sent the probe) arrive instead of aborting the whole scan.
+        Err(_) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
+            Ok(s) => s,
+            Err(_) => return locations,
+        },
     };
 
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = socket.set_multicast_ttl_v4(4);
 
     let target: std::net::SocketAddr = SSDP_MULTICAST_ADDR.parse().unwrap();
-    let _ = socket.send_to(msg.as_bytes(), target);
 
     let start = std::time::Instant::now();
     let mut buf = [0u8; 4096];
     let loc_re = Regex::new(r"(?i)LOCATION:\s*(\S+)").unwrap();
     let mut seen = HashSet::new();
 
+    // Multicast probes are regularly dropped (Wi-Fi power save, busy routers),
+    // so retransmit a few times inside the collection window. A single lost
+    // datagram used to turn a working search into "no devices found".
+    let mut sends_left = 3u32;
+    let mut next_send = start;
+
     while start.elapsed() < timeout {
+        // Compare against the current instant: `start` never moves, so using
+        // it here would only ever allow the very first probe to go out.
+        if sends_left > 0 && std::time::Instant::now() >= next_send {
+            let _ = socket.send_to(msg.as_bytes(), target);
+            sends_left -= 1;
+            next_send += Duration::from_millis(700);
+        }
         if let Ok((len, _)) = socket.recv_from(&mut buf) {
             let resp_text = String::from_utf8_lossy(&buf[..len]);
             if let Some(caps) = loc_re.captures(&resp_text) {
@@ -333,7 +351,86 @@ pub async fn discover_all_dlna(cfg_mgr: &ConfigManager) -> Result<Vec<Discovered
         }
     }
 
+    // Refresh the cache the Explorer context menu reads for its submenu. An
+    // empty sweep must not wipe it (the search is best-effort), and the saved
+    // TV is always kept listed even when it never answers SSDP.
+    if !devices.is_empty() {
+        cache_discovered_devices(&devices);
+    }
+    seed_device_cache(&cfg);
+
     Ok(devices)
+}
+
+/// Caches the discovered renderers for the Explorer context menu.
+///
+/// The modern context menu asks for sub-commands while the menu is opening, so
+/// a live SSDP sweep (several seconds) is impossible there. The shell instead
+/// reads this file, which every discovery run refreshes. Format: one
+/// `name<TAB>control URL` line per TV.
+fn cache_discovered_devices(devices: &[DiscoveredDevice]) {
+    let path = std::env::temp_dir().join("stream_to_player_devices.txt");
+    let mut text = String::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for device in devices {
+        let control_url = device.control_url.trim();
+        if control_url.is_empty() || seen.contains(&control_url) {
+            continue;
+        }
+        seen.push(control_url);
+        let name = device.friendly_name.replace(['\t', '\r', '\n'], " ");
+        let name = name.trim();
+        let name = if name.is_empty() {
+            device.location_url.trim()
+        } else {
+            name
+        };
+        text.push_str(name);
+        text.push('\t');
+        text.push_str(control_url);
+        text.push('\n');
+    }
+    let _ = std::fs::write(path, text);
+}
+
+/// Adds the saved TV to the Explorer device cache if it is not listed yet.
+///
+/// Startup discovery is skipped when the saved renderer already answers, so
+/// without this the context-menu submenu would stay empty until the user ran
+/// "Find TV" once.
+pub fn seed_device_cache(cfg: &crate::config::AppConfig) {
+    let control_url = cfg.dlna_control_url.trim();
+    if control_url.is_empty() {
+        return;
+    }
+
+    let path = std::env::temp_dir().join("stream_to_player_devices.txt");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let already_listed = text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .any(|(_, url)| url.trim() == control_url);
+    if already_listed {
+        return;
+    }
+
+    let name = if cfg.dlna_friendly_name.is_empty() {
+        cfg.dlna_host.as_str()
+    } else {
+        cfg.dlna_friendly_name.as_str()
+    };
+    if name.is_empty() {
+        return;
+    }
+
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&name.replace(['\t', '\r', '\n'], " "));
+    text.push('\t');
+    text.push_str(control_url);
+    text.push('\n');
+    let _ = std::fs::write(path, text);
 }
 
 /// Checks whether the configured DLNA device responds to a lightweight GetTransportInfo query.
@@ -350,9 +447,20 @@ pub async fn check_dlna_availability(ctrl_url: &str) -> bool {
 }
 
 /// Initiates DLNA casting of a stream URL to the configured AVTransport endpoint.
-pub async fn dlna_cast(cfg_mgr: &ConfigManager, mut cast_url: String, title: &str) -> serde_json::Value {
+///
+/// `target` overrides the saved control URL, which is how the Explorer device
+/// submenu casts to a TV without rewriting the user's settings.
+pub async fn dlna_cast(
+    cfg_mgr: &ConfigManager,
+    mut cast_url: String,
+    title: &str,
+    target: Option<&str>,
+) -> serde_json::Value {
     let cfg = cfg_mgr.get().await;
-    let ctrl_url = cfg.dlna_control_url.clone();
+    let ctrl_url = match target {
+        Some(url) if !url.is_empty() => url.to_string(),
+        _ => cfg.dlna_control_url.clone(),
+    };
     if ctrl_url.is_empty() {
         return serde_json::json!({
             "success": false,
@@ -406,10 +514,23 @@ pub async fn dlna_cast(cfg_mgr: &ConfigManager, mut cast_url: String, title: &st
     
     // Start keepalive if cast was successful
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-        start_keepalive_for_current(cfg_mgr).await;
+        start_keepalive_for_target(&ctrl_url).await;
     }
     
     result
+}
+
+/// Stops playback on an explicit renderer.
+///
+/// Called before announcing a new stream so the TV always ends the previous
+/// one first instead of ignoring (or interleaving with) the new URI.
+pub async fn dlna_stop_target(ctrl_url: &str) -> bool {
+    if ctrl_url.is_empty() {
+        return false;
+    }
+    let _guard = DLNA_SOAP_LOCK.lock().await;
+    let stop_body = r#"<u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop>"#;
+    call_soap(ctrl_url, "Stop", stop_body, 5).await.is_ok()
 }
 
 /// Stops active DLNA playback.
@@ -496,14 +617,24 @@ pub async fn stop_keepalive(ctrl_url: &str) {
     }
 }
 
-/// Starts keepalive for the currently configured DLNA device (called after successful cast).
-pub async fn start_keepalive_for_current(cfg_mgr: &ConfigManager) {
-    let cfg = cfg_mgr.get().await;
-    let ctrl_url = cfg.dlna_control_url.clone();
+/// Starts keepalive for an explicit control URL (a cast can target a device
+/// that is not the saved one, e.g. from the Explorer submenu).
+pub async fn start_keepalive_for_target(ctrl_url: &str) {
     if !ctrl_url.is_empty() {
-        let handle = start_keepalive(ctrl_url.clone());
+        let handle = start_keepalive(ctrl_url.to_string());
         let mut guard = KEEPALIVE_STATE.lock().await;
-        *guard = Some((ctrl_url, handle));
+        // Replace, do not stack: only one cast is live at a time.
+        if let Some((_, previous)) = guard.take() {
+            previous.abort();
+        }
+        *guard = Some((ctrl_url.to_string(), handle));
+    }
+}
+
+/// Stops keepalive for an explicit control URL.
+pub async fn stop_keepalive_for_target(ctrl_url: &str) {
+    if !ctrl_url.is_empty() {
+        stop_keepalive(ctrl_url).await;
     }
 }
 
@@ -529,6 +660,27 @@ pub fn start_dlna_poller(cfg_mgr: ConfigManager) {
     });
 }
 
+/// Keeps the Explorer context-menu device cache current.
+///
+/// The shell asks for sub-commands while the menu is opening, so it can only
+/// show what was cached beforehand. This worker sweeps the network right after
+/// start and then every `REFRESH_SECS`, rewriting
+/// `%TEMP%\stream_to_player_devices.txt` — without ever touching the
+/// configured TV, so a stale or switched-off renderer simply drops out of the
+/// menu while the saved one stays listed via [`seed_device_cache`].
+pub fn start_device_cache_refresh(cfg_mgr: ConfigManager) {
+    const REFRESH_SECS: u64 = 300;
+
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = discover_all_dlna(&cfg_mgr).await {
+                eprintln!("[DLNA] Background device scan failed: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(REFRESH_SECS)).await;
+        }
+    });
+}
+
 /// One-shot startup discovery, throttled to once a day while the saved TV is reachable.
 ///
 /// The Python build did this so every browser launch did not fire an SSDP sweep:
@@ -537,6 +689,9 @@ pub async fn auto_discover_dlna(cfg_mgr: ConfigManager) {
     const DISCOVER_INTERVAL: f64 = 86_400.0;
 
     let cfg = cfg_mgr.get().await;
+    // Populate the Explorer submenu immediately with the saved TV; a scan may
+    // take seconds and is skipped entirely when the device is reachable.
+    seed_device_cache(&cfg);
     let has_url = !cfg.dlna_control_url.is_empty();
     let reachable = if has_url {
         check_dlna_availability(&cfg.dlna_control_url).await

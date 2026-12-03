@@ -21,6 +21,9 @@ pub const ID_TRAY_SETTINGS: usize = 1004;
 pub const ID_TRAY_PLAYER: usize = 1005;
 pub const ID_TRAY_PROXY: usize = 1006;
 pub const ID_TRAY_AUTOSTART: usize = 1007;
+pub const ID_TRAY_SERVER: usize = 1008;
+pub const ID_TRAY_DLNA: usize = 1009;
+pub const ID_TRAY_REMUX: usize = 1010;
 
 static APP_TITLE: OnceLock<String> = OnceLock::new();
 
@@ -175,6 +178,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+/// One informational tray row. The tab right-aligns the state column, so the
+/// menu reads like a small status table instead of ragged sentences.
+fn tray_status_line(active: bool, label: &str, active_text: &str, idle_text: &str) -> Vec<u16> {
+    let marker = if active { "●" } else { "○" };
+    let state = if active { active_text } else { idle_text };
+    to_wide_null(&format!("{} {}\t{}", marker, label, state))
+}
+
 unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         WM_TRAY_ICON => {
@@ -192,21 +203,24 @@ unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize
                     let beacon = crate::status::snapshot();
                     let player_active =
                         crate::native_host::any_player_running() || beacon.players;
-                    let player_wide = to_wide_null(if player_active {
-                        "● Player  [playing]"
-                    } else {
-                        "○ Player  (idle)"
-                    });
+                    let player_wide =
+                        tray_status_line(player_active, "Player", "playing", "idle");
                     let proxy_session =
                         crate::hls_proxy::proxy_session_active() || beacon.proxy_session;
                     let proxy_server = crate::hls_proxy::proxy_active() || beacon.proxy_server;
-                    let proxy_wide = to_wide_null(if proxy_session {
-                        "● Proxy  [streaming]"
-                    } else if proxy_server {
-                        "● Server  [ready :8085]"
-                    } else {
-                        "○ Server  (idle)"
-                    });
+                    let dlna_server = crate::mediaserver::is_running() || beacon.dlna;
+                    let remux_active = crate::mkv_remux::remux_active() || beacon.remux;
+
+                    let proxy_wide = tray_status_line(proxy_session, "Proxy", "streaming", "idle");
+                    let proxy_port = crate::hls_proxy::proxy_port()
+                        .map(|p| format!("ready :{p}"))
+                        .unwrap_or_else(|| "ready".to_string());
+                    let server_wide = tray_status_line(proxy_server, "Server", &proxy_port, "idle");
+                    let dlna_port = crate::mediaserver::http_port()
+                        .map(|p| format!("ready :{p}"))
+                        .unwrap_or_else(|| "ready".to_string());
+                    let dlna_wide = tray_status_line(dlna_server, "DLNA", &dlna_port, "idle");
+                    let remux_wide = tray_status_line(remux_active, "Remux", "working", "idle");
                     let autostart_enabled = crate::firefox::is_autostart_enabled();
                     let autostart_wide = to_wide_null(if autostart_enabled {
                         "✓ Start with Windows"
@@ -224,6 +238,9 @@ unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize
                     AppendMenuW(h_menu, MF_SEPARATOR, 0, std::ptr::null());
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_PLAYER, player_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_PROXY, proxy_wide.as_ptr());
+                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_SERVER, server_wide.as_ptr());
+                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_DLNA, dlna_wide.as_ptr());
+                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_REMUX, remux_wide.as_ptr());
                     AppendMenuW(h_menu, MF_SEPARATOR, 0, std::ptr::null());
                     AppendMenuW(h_menu, MF_STRING, ID_TRAY_AUTOSTART, autostart_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING, ID_TRAY_SETTINGS, settings_wide.as_ptr());

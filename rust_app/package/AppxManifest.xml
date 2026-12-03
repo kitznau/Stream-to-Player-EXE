@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Sparse package that gives the portable Stream-to-Player.exe a package
+  identity, so its "Cast Video" command shows up in the Windows 11 context
+  menu (not only under "Show more options").
+
+  Registered by install-context-menu.ps1:
+    Add-AppxPackage -Path <this>.msix -ExternalLocation <folder of Stream-to-Player.exe>
+
+  The application binary itself stays outside the package (sparse package);
+  only the COM command DLL and these assets are packaged.
+
+  Note: do NOT add EntryPoint="Windows.FullTrustApplication" here. Together
+  with uap10:RuntimeBehavior="win32App" makeappx rejects the manifest, which is
+  why the attribute is absent (this matches WinRAR/PowerToys/Notepad++).
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
+
+  <Identity
+    Name="StreamToPlayer.ContextMenu"
+    Publisher="CN=Stream to Player"
+    Version="1.0.0.1"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Stream to Player</DisplayName>
+    <PublisherDisplayName>Stream to Player</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26300.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="StreamToPlayer"
+      Executable="Stream-to-Player.exe"
+      uap10:TrustLevel="mediumIL"
+      uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+        AppListEntry="none"
+        DisplayName="Stream to Player"
+        Description="Cast local videos to a DLNA TV"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+
+      <Extensions>
+        <!-- COM server hosting the IExplorerCommand implementation (StpContextMenu.dll). -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="Stream to Player Cast Command">
+              <com:Class
+                Id="7E3C1A5B-2D4F-4B9A-9C81-6F2E5A0D3B47"
+                Path="StpContextMenu.dll"
+                ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+
+        <!-- "Cast Video" in the modern Windows 11 context menu.
+             Type="*" is used (the same shape WinRAR/PowerToys use) and the COM
+             server hides the verb itself for anything that is not a video. -->
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="CastVideo" Clsid="7E3C1A5B-2D4F-4B9A-9C81-6F2E5A0D3B47" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+</Package>
