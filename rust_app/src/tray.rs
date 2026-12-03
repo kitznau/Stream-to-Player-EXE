@@ -656,14 +656,23 @@ unsafe fn draw_menu_header(hdc: isize, rect: &RECT) {
         .get()
         .map(|v| format!("v{v}"))
         .unwrap_or_default();
+    // The version sits on the title line, flush with the right edge, instead
+    // of taking a second line under the product name.
+    let version_right = rect.right - scale(16);
+    let version_width = text_width(
+        hdc,
+        MENU_FONT_SMALL.load(Ordering::Relaxed),
+        &version,
+    );
+    let version_left = version_right - version_width;
     draw_text(
         hdc,
         &title,
         RECT {
             left: text_x,
-            top: rect.top + scale(6),
-            right: rect.right - scale(16),
-            bottom: rect.top + scale(25),
+            top: rect.top,
+            right: version_left - scale(10),
+            bottom: rect.bottom,
         },
         MENU_FONT_TITLE.load(Ordering::Relaxed),
         C_TEXT,
@@ -673,14 +682,14 @@ unsafe fn draw_menu_header(hdc: isize, rect: &RECT) {
         hdc,
         &version,
         RECT {
-            left: text_x,
-            top: rect.top + scale(25),
-            right: rect.right - scale(16),
-            bottom: rect.top + scale(43),
+            left: version_left,
+            top: rect.top,
+            right: version_right,
+            bottom: rect.bottom,
         },
         MENU_FONT_SMALL.load(Ordering::Relaxed),
         C_MUTED,
-        DT_VCENTER | DT_SINGLELINE,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 }
 
