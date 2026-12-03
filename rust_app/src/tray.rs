@@ -21,9 +21,15 @@ pub const ID_TRAY_SETTINGS: usize = 1004;
 pub const ID_TRAY_PLAYER: usize = 1005;
 pub const ID_TRAY_PROXY: usize = 1006;
 pub const ID_TRAY_AUTOSTART: usize = 1007;
-pub const ID_TRAY_SERVER: usize = 1008;
 pub const ID_TRAY_DLNA: usize = 1009;
 pub const ID_TRAY_REMUX: usize = 1010;
+pub const ID_TRAY_TV: usize = 1011;
+
+const MF_CHECKED: u32 = 0x00000008;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const MB_YESNO: u32 = 0x00000004;
+const MB_ICONQUESTION: u32 = 0x00000020;
+const IDYES: i32 = 6;
 
 static APP_TITLE: OnceLock<String> = OnceLock::new();
 
@@ -129,6 +135,7 @@ extern "system" {
     fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     fn LoadIconW(hInstance: isize, lpIconName: *const u16) -> isize;
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+    fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 }
 
 static CONFIG: OnceLock<crate::config::ConfigManager> = OnceLock::new();
@@ -183,13 +190,50 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 fn tray_status_line(active: bool, label: &str, active_text: &str, idle_text: &str) -> Vec<u16> {
     let marker = if active { "●" } else { "○" };
     let state = if active { active_text } else { idle_text };
+    // Menu text treats '&' as an accelerator prefix; renderer names may
+    // contain it, so double it to keep the literal ampersand.
+    let label = label.replace('&', "&&");
+    let state = state.replace('&', "&&");
     to_wide_null(&format!("{} {}\t{}", marker, label, state))
+}
+
+/// True while something is playing or converting, i.e. a quit that would
+/// interrupt visible work.
+fn playback_busy() -> bool {
+    let beacon = crate::status::snapshot();
+    crate::native_host::any_player_running()
+        || beacon.players
+        || crate::hls_proxy::proxy_session_active()
+        || beacon.proxy_session
+        || crate::mkv_remux::remux_active()
+        || beacon.remux
+}
+
+/// Asks before an exit that would kill active playback or a remux job.
+unsafe fn confirm_quit(hwnd: isize) -> bool {
+    let text = to_wide_null("Playback is active. Stop it and quit Stream to Player?");
+    let caption = to_wide_null("Stream to Player");
+    MessageBoxW(
+        hwnd,
+        text.as_ptr(),
+        caption.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    ) == IDYES
 }
 
 unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         WM_TRAY_ICON => {
             let event = (l_param & 0xFFFF) as u32;
+
+            // A left double-click is the usual shortcut to the main window.
+            if event == WM_LBUTTONDBLCLK {
+                if let Some(cfg) = CONFIG.get() {
+                    crate::settings::open_settings(cfg.clone());
+                }
+                return 0;
+            }
+
             if event == WM_RBUTTONUP {
                 let h_menu = CreatePopupMenu();
                 if h_menu != 0 {
@@ -203,46 +247,102 @@ unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize
                     let beacon = crate::status::snapshot();
                     let player_active =
                         crate::native_host::any_player_running() || beacon.players;
-                    let player_wide =
-                        tray_status_line(player_active, "Player", "playing", "idle");
                     let proxy_session =
                         crate::hls_proxy::proxy_session_active() || beacon.proxy_session;
                     let proxy_server = crate::hls_proxy::proxy_active() || beacon.proxy_server;
                     let dlna_server = crate::mediaserver::is_running() || beacon.dlna;
                     let remux_active = crate::mkv_remux::remux_active() || beacon.remux;
 
-                    let proxy_wide = tray_status_line(proxy_session, "Proxy", "streaming", "idle");
-                    let proxy_port = crate::hls_proxy::proxy_port()
-                        .map(|p| format!("ready :{p}"))
-                        .unwrap_or_else(|| "ready".to_string());
-                    let server_wide = tray_status_line(proxy_server, "Server", &proxy_port, "idle");
-                    let dlna_port = crate::mediaserver::http_port()
-                        .map(|p| format!("ready :{p}"))
-                        .unwrap_or_else(|| "ready".to_string());
-                    let dlna_wide = tray_status_line(dlna_server, "DLNA", &dlna_port, "idle");
-                    let remux_wide = tray_status_line(remux_active, "Remux", "working", "idle");
-                    let autostart_enabled = crate::firefox::is_autostart_enabled();
-                    let autostart_wide = to_wide_null(if autostart_enabled {
-                        "✓ Start with Windows"
+                    let cfg = read_config();
+                    let registered = cfg
+                        .as_ref()
+                        .map(|c| c.firefox_registered)
+                        .unwrap_or(false);
+                    let tv_name = cfg
+                        .as_ref()
+                        .map(|c| {
+                            if !c.dlna_friendly_name.trim().is_empty() {
+                                c.dlna_friendly_name.trim().to_string()
+                            } else {
+                                c.dlna_host.trim().to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    // Long renderer names would otherwise stretch the whole menu.
+                    let tv_label = if tv_name.chars().count() > 28 {
+                        let mut s: String = tv_name.chars().take(27).collect();
+                        s.push('…');
+                        s
                     } else {
-                        "  Start with Windows"
-                    });
+                        tv_name
+                    };
+                    let tv_wide = tray_status_line(
+                        !tv_label.is_empty(),
+                        "TV",
+                        &tv_label,
+                        "not selected",
+                    );
+
+                    let player_wide =
+                        tray_status_line(player_active, "Player", "playing", "idle");
+
+                    // The listener and the HLS session are one subsystem; a
+                    // single row avoids the old "Proxy idle / Server ready"
+                    // contradiction. The dot reflects the listener, the text
+                    // distinguishes an idle server from an active stream.
+                    let proxy_port = crate::hls_proxy::proxy_port();
+                    let proxy_text = if proxy_session {
+                        match proxy_port {
+                            Some(p) => format!("streaming · :{p}"),
+                            None => "streaming".to_string(),
+                        }
+                    } else if proxy_server {
+                        match proxy_port {
+                            Some(p) => format!("idle · :{p}"),
+                            None => "idle".to_string(),
+                        }
+                    } else {
+                        "off".to_string()
+                    };
+                    let proxy_wide = tray_status_line(
+                        proxy_session || proxy_server,
+                        "Proxy",
+                        &proxy_text,
+                        "off",
+                    );
+
+                    let dlna_text = if dlna_server {
+                        match crate::mediaserver::http_port() {
+                            Some(p) => format!("ready · :{p}"),
+                            None => "ready".to_string(),
+                        }
+                    } else {
+                        "off".to_string()
+                    };
+                    let dlna_wide =
+                        tray_status_line(dlna_server, "DLNA", &dlna_text, "off");
+
+                    let autostart_enabled = crate::firefox::is_autostart_enabled();
+                    let autostart_wide = to_wide_null("Start with Windows");
+                    let autostart_flags = MF_STRING
+                        | if autostart_enabled { MF_CHECKED } else { 0 };
                     let settings_wide = to_wide_null("Settings...");
                     let register_wide = to_wide_null("Register in Firefox");
                     let quit_wide = to_wide_null("Quit");
-                    let registered = read_config()
-                        .map(|c| c.firefox_registered)
-                        .unwrap_or(false);
 
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_APP_TITLE, title_wide.as_ptr());
                     AppendMenuW(h_menu, MF_SEPARATOR, 0, std::ptr::null());
+                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_TV, tv_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_PLAYER, player_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_PROXY, proxy_wide.as_ptr());
-                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_SERVER, server_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_DLNA, dlna_wide.as_ptr());
-                    AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_REMUX, remux_wide.as_ptr());
+                    if remux_active {
+                        let remux_wide =
+                            tray_status_line(true, "Remux", "working", "idle");
+                        AppendMenuW(h_menu, MF_STRING | MF_DISABLED, ID_TRAY_REMUX, remux_wide.as_ptr());
+                    }
                     AppendMenuW(h_menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(h_menu, MF_STRING, ID_TRAY_AUTOSTART, autostart_wide.as_ptr());
+                    AppendMenuW(h_menu, autostart_flags, ID_TRAY_AUTOSTART, autostart_wide.as_ptr());
                     AppendMenuW(h_menu, MF_STRING, ID_TRAY_SETTINGS, settings_wide.as_ptr());
                     if !registered {
                         AppendMenuW(h_menu, MF_STRING, ID_TRAY_REGISTER, register_wide.as_ptr());
@@ -274,7 +374,9 @@ unsafe extern "system" fn tray_window_proc(hwnd: isize, msg: u32, w_param: usize
                     mark_firefox_registered();
                 }
             } else if cmd_id == ID_TRAY_QUIT {
-                DestroyWindow(hwnd);
+                if !playback_busy() || confirm_quit(hwnd) {
+                    DestroyWindow(hwnd);
+                }
             }
             0
         }

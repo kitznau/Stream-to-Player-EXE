@@ -167,6 +167,7 @@ const EC_RIGHTMARGIN: usize = 0x0002;
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
 const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 const SW_HIDE: i32 = 0;
 const GWLP_USERDATA: i32 = -21;
 const SM_CXSCREEN: i32 = 0;
@@ -466,7 +467,7 @@ extern "system" {
     fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
-    fn UpdateWindow(hWnd: isize) -> i32;
+    fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;    fn UpdateWindow(hWnd: isize) -> i32;
     fn SetForegroundWindow(hWnd: isize) -> i32;
     fn LoadCursorW(hInstance: isize, lpCursorName: *const u16) -> isize;
     fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
@@ -1101,6 +1102,18 @@ pub fn open_settings(cfg: ConfigManager) {
             SetForegroundWindow(WINDOW_HWND.load(Ordering::SeqCst));
         }
         return;
+    }
+    // A `--settings` process (browser launch, shortcut, deploy script) can own
+    // the window while the tray lives in another process. Focus that window
+    // instead of opening a duplicate copy.
+    unsafe {
+        let class = to_wide("StreamToPlayerSettings");
+        let existing = FindWindowW(class.as_ptr(), std::ptr::null());
+        if existing != 0 {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            return;
+        }
     }
     std::thread::spawn(move || run_settings_window(cfg));
 }
