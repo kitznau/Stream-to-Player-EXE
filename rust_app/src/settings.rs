@@ -74,7 +74,6 @@ const ID_DLNA_HOST: i32 = 101;
 const ID_DLNA_PORT: i32 = 102;
 const ID_STATUS: i32 = 103;
 const ID_DEVICE: i32 = 104;
-const ID_HINT: i32 = 12;
 const ID_SEC_NET: i32 = 13;
 const ID_SEC_TV: i32 = 14;
 const ID_SEC_MEDIA: i32 = 15;
@@ -1489,8 +1488,6 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
         s(258), s(NET_Y + 120), s(84), s(18), SS_LEFT, font);
     let host_edit = field(hwnd, ID_DLNA_HOST, s(40), s(NET_Y + 138), s(210), s(32), font, line_h);
     let port_edit = field(hwnd, ID_DLNA_PORT, s(258), s(NET_Y + 138), s(84), s(32), font, line_h);
-    control(hwnd, "STATIC", "Auto-filled when you pick a TV.", ID_HINT,
-        s(LEFT_IN_X), s(NET_Y + 178), s(340), s(16), SS_LEFT, font_small);
 
     // ── TV card ───────────────────────────────────────────────────────────
     control(hwnd, "STATIC", "Television", ID_SEC_TV,
@@ -2096,7 +2093,7 @@ unsafe extern "system" fn settings_window_proc(
             let id = GetDlgCtrlID(l_param);
             SetBkMode(hdc, TRANSPARENT);
             match id {
-                ID_HINT | ID_HINT_MEDIA | ID_MEDIA_EMPTY | ID_STATUS => {
+                ID_HINT_MEDIA | ID_MEDIA_EMPTY | ID_STATUS => {
                     SetTextColor(hdc, C_MUTED)
                 }
                 ID_SEC_NET | ID_SEC_TV | ID_SEC_MEDIA | ID_DEVICE => SetTextColor(hdc, C_TEXT),
