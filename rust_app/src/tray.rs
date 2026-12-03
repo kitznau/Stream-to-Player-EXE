@@ -44,7 +44,7 @@ const MENU_HEADER_H: i32 = 40;
 const MENU_STATUS_H: i32 = 28;
 const MENU_ACTION_H: i32 = 32;
 const MENU_SEP_H: i32 = 7;
-const MENU_BOTTOM_PAD: i32 = 16;
+const MENU_BOTTOM_PAD: i32 = 8;
 
 // Palette (COLORREF = 0x00BBGGRR), matching the settings window.
 const C_WHITE: u32 = 0x00FFFFFF;
@@ -953,7 +953,8 @@ fn build_menu_rows() -> Vec<MenuRow> {
         dot: DotKind::Idle,
         checked: false,
     });
-    // Breathing room under the last action, matching the 16 px side inset.
+    // A small breathing room under the last action; a full side inset reads
+    // as an empty strip at this menu height.
     rows.push(MenuRow {
         kind: RowKind::Spacer,
         id: 0,
