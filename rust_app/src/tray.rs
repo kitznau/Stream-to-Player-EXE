@@ -44,7 +44,7 @@ const MENU_HEADER_H: i32 = 40;
 const MENU_STATUS_H: i32 = 28;
 const MENU_ACTION_H: i32 = 32;
 const MENU_SEP_H: i32 = 7;
-const MENU_BOTTOM_PAD: i32 = 8;
+const MENU_BOTTOM_PAD: i32 = 4;
 
 // Palette (COLORREF = 0x00BBGGRR), matching the settings window.
 const C_WHITE: u32 = 0x00FFFFFF;
