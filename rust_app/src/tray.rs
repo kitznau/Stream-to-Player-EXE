@@ -40,10 +40,11 @@ const IDYES: i32 = 6;
 
 // Owner-drawn menu surface, authored in 96-DPI logical units.
 const MENU_W: i32 = 300;
-const MENU_HEADER_H: i32 = 50;
+const MENU_HEADER_H: i32 = 40;
 const MENU_STATUS_H: i32 = 28;
 const MENU_ACTION_H: i32 = 32;
 const MENU_SEP_H: i32 = 7;
+const MENU_BOTTOM_PAD: i32 = 16;
 
 // Palette (COLORREF = 0x00BBGGRR), matching the settings window.
 const C_WHITE: u32 = 0x00FFFFFF;
@@ -146,6 +147,7 @@ enum RowKind {
     Status,
     Separator,
     Action,
+    Spacer,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +174,7 @@ impl MenuRow {
             RowKind::Status => MENU_STATUS_H,
             RowKind::Separator => MENU_SEP_H,
             RowKind::Action => MENU_ACTION_H,
+            RowKind::Spacer => MENU_BOTTOM_PAD,
         }
     }
 }
@@ -534,50 +537,6 @@ unsafe fn draw_glyph(hdc: isize, glyph: char, x: i32, y: i32, size: i32, color: 
     SelectObject(hdc, old_font);
 }
 
-unsafe fn draw_windows_mark(hdc: isize, x: i32, y: i32, size: i32, color: u32) {
-    let gap = scale(1).max(1);
-    let pane = (size - gap) / 2;
-    if pane <= 0 {
-        return;
-    }
-    let brush = CreateSolidBrush(color);
-    if brush == 0 {
-        return;
-    }
-    let old_brush = SelectObject(hdc, brush);
-    let panes = [
-        RECT {
-            left: x,
-            top: y,
-            right: x + pane,
-            bottom: y + pane,
-        },
-        RECT {
-            left: x + pane + gap,
-            top: y,
-            right: x + size,
-            bottom: y + pane,
-        },
-        RECT {
-            left: x,
-            top: y + pane + gap,
-            right: x + pane,
-            bottom: y + size,
-        },
-        RECT {
-            left: x + pane + gap,
-            top: y + pane + gap,
-            right: x + size,
-            bottom: y + size,
-        },
-    ];
-    for pane_rect in &panes {
-        FillRect(hdc, pane_rect, brush);
-    }
-    SelectObject(hdc, old_brush);
-    DeleteObject(brush);
-}
-
 unsafe fn draw_status_dot(hdc: isize, cx: i32, cy: i32, dot: DotKind) {
     let (core, halo) = match dot {
         DotKind::Active => (C_OK, C_OK_SOFT),
@@ -605,7 +564,6 @@ unsafe fn draw_status_dot(hdc: isize, cx: i32, cy: i32, dot: DotKind) {
 
 unsafe fn draw_action_icon(hdc: isize, id: usize, x: i32, y: i32, size: i32, color: u32) {
     match id {
-        ID_TRAY_AUTOSTART => draw_windows_mark(hdc, x, y, size, color),
         ID_TRAY_SETTINGS => draw_glyph(hdc, '\u{E713}', x, y, size, color),
         ID_TRAY_REGISTER => draw_glyph(hdc, '\u{E774}', x, y, size, color),
         ID_TRAY_QUIT => draw_glyph(hdc, '\u{E7E8}', x, y, size, color),
@@ -820,6 +778,7 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
                 C_BORDER,
             );
         }
+        RowKind::Spacer => {}
     }
 }
 
@@ -962,14 +921,6 @@ fn build_menu_rows() -> Vec<MenuRow> {
     });
     rows.push(MenuRow {
         kind: RowKind::Action,
-        id: ID_TRAY_AUTOSTART,
-        label: "Start with Windows".to_string(),
-        detail: String::new(),
-        dot: DotKind::Idle,
-        checked: crate::firefox::is_autostart_enabled(),
-    });
-    rows.push(MenuRow {
-        kind: RowKind::Action,
         id: ID_TRAY_SETTINGS,
         label: "Settings...".to_string(),
         detail: String::new(),
@@ -997,7 +948,16 @@ fn build_menu_rows() -> Vec<MenuRow> {
     rows.push(MenuRow {
         kind: RowKind::Action,
         id: ID_TRAY_QUIT,
-        label: "Quit".to_string(),
+        label: "Exit".to_string(),
+        detail: String::new(),
+        dot: DotKind::Idle,
+        checked: false,
+    });
+    // Breathing room under the last action, matching the 16 px side inset.
+    rows.push(MenuRow {
+        kind: RowKind::Spacer,
+        id: 0,
+        label: String::new(),
         detail: String::new(),
         dot: DotKind::Idle,
         checked: false,
