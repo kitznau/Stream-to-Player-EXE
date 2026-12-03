@@ -403,6 +403,13 @@ async fn handle_action(
                 }
             }
 
+            // The keep-alive switch lives in the settings window, which may be a
+            // different process; read the saved value so a fresh session honours
+            // it without restarting the app.
+            let keep_alive = ConfigManager::read_from_disk()
+                .map(|c| c.keep_alive_playback)
+                .unwrap_or(cfg_mgr.get().await.keep_alive_playback);
+            proxy.set_keep_alive(keep_alive).await;
             proxy.new_session(url, Some(clean_headers(msg.get("browserHeaders")))).await;
             crate::hls_proxy::set_proxy_session(true);
             serde_json::json!({ "success": true, "proxyUrl": proxy.url_for(url).await })

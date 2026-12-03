@@ -68,6 +68,8 @@ struct ProxyState {
     session_headers: HashMap<String, String>,
     selected_variant: Option<String>,
     master_text: Option<String>,
+    keep_alive: bool,
+    keep_alive_gen: u64,
     bytes_sent: u64,
     requests: u64,
     active_connections: usize,
@@ -84,6 +86,8 @@ impl ProxyState {
             session_headers: HashMap::new(),
             selected_variant: None,
             master_text: None,
+            keep_alive: false,
+            keep_alive_gen: 0,
             bytes_sent: 0,
             requests: 0,
             active_connections: 0,
@@ -256,6 +260,7 @@ impl HlsProxy {
             if let Some(h) = &headers {
                 body["headers"] = serde_json::to_value(h).unwrap_or_default();
             }
+            body["keepAlive"] = serde_json::json!(self.state.read().await.keep_alive);
             let _ = client
                 .post(&format!("http://{}:8085/start_session", computer_ip))
                 .json(&body)
@@ -283,6 +288,9 @@ impl HlsProxy {
         st.started_at = Instant::now();
         st.selected_variant = None;
         st.master_text = None;
+        st.keep_alive_gen = st.keep_alive_gen.wrapping_add(1);
+        let generation = st.keep_alive_gen;
+        let keep_alive = st.keep_alive;
 
         // Fetch master playlist once to extract optimal variant stream
         drop(st);
@@ -291,6 +299,63 @@ impl HlsProxy {
             st2.selected_variant = best_variant;
             st2.master_text = Some(master_text);
         }
+
+        if keep_alive {
+            Self::spawn_keep_alive(self.state.clone(), generation, url.to_string());
+        }
+    }
+
+    /// Enables or disables the 15-second playlist ping for the next session.
+    pub async fn set_keep_alive(&self, enabled: bool) {
+        self.state.write().await.keep_alive = enabled;
+    }
+
+    /// Background ping that keeps an upstream playback session from expiring.
+    ///
+    /// Some providers drop a stream (or its signed URL) when no playlist was
+    /// requested for a while, for example while the TV is paused. A GET of the
+    /// selected playlist every 15 s is enough to hold it open. The loop ends as
+    /// soon as the session is replaced or stopped.
+    fn spawn_keep_alive(
+        state: Arc<RwLock<ProxyState>>,
+        generation: u64,
+        session_url: String,
+    ) {
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let (active, headers, target) = {
+                    let st = state.read().await;
+                    let active = st.keep_alive
+                        && st.keep_alive_gen == generation
+                        && st.session_url.as_deref() == Some(session_url.as_str());
+                    let target = st
+                        .selected_variant
+                        .clone()
+                        .unwrap_or_else(|| session_url.clone());
+                    (active, st.session_headers.clone(), target)
+                };
+                if !active {
+                    break;
+                }
+
+                let mut req = client
+                    .get(&target)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0)")
+                    .header("Accept-Encoding", "identity");
+                for (k, v) in &headers {
+                    if let (Ok(h_name), Ok(h_val)) = (
+                        k.parse::<reqwest::header::HeaderName>(),
+                        v.parse::<reqwest::header::HeaderValue>(),
+                    ) {
+                        req = req.header(h_name, h_val);
+                    }
+                }
+                // The request itself is the keep-alive; the body is irrelevant.
+                let _ = req.send().await;
+            }
+        });
     }
 
     async fn select_best_variant(
@@ -612,6 +677,10 @@ async fn handle_request(
             if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 let url = json.get("url").and_then(|v| v.as_str()).unwrap_or_default();
                 let headers = json.get("headers").cloned();
+                let keep_alive = json
+                    .get("keepAlive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 
                 let headers_map = headers.and_then(|h| {
                     if let serde_json::Value::Object(obj) = h {
@@ -628,7 +697,7 @@ async fn handle_request(
                 });
                 
                 let hdrs = headers_map.unwrap_or_default();
-                {
+                let generation = {
                     let mut st = self.state.write().await;
                     st.session_url = Some(url.to_string());
                     st.session_headers = hdrs.clone();
@@ -639,12 +708,19 @@ async fn handle_request(
                     st.started_at = Instant::now();
                     st.selected_variant = None;
                     st.master_text = None;
-                }
+                    st.keep_alive = keep_alive;
+                    st.keep_alive_gen = st.keep_alive_gen.wrapping_add(1);
+                    st.keep_alive_gen
+                };
                 
                 if let Ok((best_variant, master_text)) = Self::select_best_variant(url, &hdrs).await {
                     let mut st2 = self.state.write().await;
                     st2.selected_variant = best_variant;
                     st2.master_text = Some(master_text);
+                }
+
+                if keep_alive {
+                    Self::spawn_keep_alive(self.state.clone(), generation, url.to_string());
                 }
                 
                 crate::hls_proxy::set_proxy_session(true);

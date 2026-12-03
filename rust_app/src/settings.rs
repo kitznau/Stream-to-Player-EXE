@@ -177,6 +177,13 @@ const TRANSPARENT: i32 = 1;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
 const NULL_PEN: i32 = 8;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const HALFTONE: i32 = 4;
+const SRCCOPY: u32 = 0x00CC0020;
+/// Supersampling factor for the owner-drawn switch: GDI cannot antialias, so
+/// the pill is rendered at this multiple and downscaled with HALFTONE.
+const TOGGLE_SS: i32 = 4;
 
 const WS_EX_COMPOSITED: u32 = 0x02000000;
 
@@ -244,8 +251,8 @@ const RIGHT_X: i32 = 436;
 const RIGHT_W: i32 = 300;
 
 const NET_Y: i32 = 96;
-const NET_H: i32 = 196;
-const TV_Y: i32 = 308;
+const NET_H: i32 = 186;
+const TV_Y: i32 = 298;
 const TV_H: i32 = 188;
 const MEDIA_Y: i32 = 96;
 
@@ -385,6 +392,28 @@ struct TEXTMETRICW {
     tm_struck_out: u8,
     tm_pitch_and_family: u8,
     tm_char_set: u8,
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct BITMAPINFOHEADER {
+    biSize: u32,
+    biWidth: i32,
+    biHeight: i32,
+    biPlanes: u16,
+    biBitCount: u16,
+    biCompression: u32,
+    biSizeImage: u32,
+    biXPelsPerMeter: i32,
+    biYPelsPerMeter: i32,
+    biClrUsed: u32,
+    biClrImportant: u32,
+}
+
+#[repr(C)]
+struct BITMAPINFO {
+    bmi_header: BITMAPINFOHEADER,
+    bmi_colors: [u32; 1],
 }
 
 #[repr(C)]
@@ -541,6 +570,30 @@ extern "system" {
     fn GetStockObject(index: i32) -> isize;
     fn GetTextMetricsW(hdc: isize, lptm: *mut TEXTMETRICW) -> i32;
     fn DeleteObject(ho: isize) -> i32;
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BITMAPINFO,
+        usage: u32,
+        ppv_bits: *mut *mut std::ffi::c_void,
+        h_section: isize,
+        offset: u32,
+    ) -> isize;
+    fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
+    fn StretchBlt(
+        hdc_dest: isize,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: isize,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        rop: u32,
+    ) -> i32;
     fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *const u8;
     fn SHGetPathFromIDListW(pidl: *const u8, buffer: *mut u16) -> i32;
     fn CoTaskMemFree(ptr: *const u8);
@@ -1193,30 +1246,19 @@ unsafe fn hline(hdc: isize, x1: i32, x2: i32, y: i32, color: u32) {
     DeleteObject(brush);
 }
 
-/// Custom on/off switch drawn in the place of the old checkbox.
-unsafe fn draw_toggle(dis: &DRAWITEMSTRUCT) {
-    let hdc = dis.hdc;
-    let r = &dis.rc_item;
-    let on = KEEP_ALIVE_ON.load(Ordering::SeqCst);
-    let enabled = dis.item_state & ODS_DISABLED == 0;
-
-    // The owner-draw button never gets a system face, so clear its rect to
-    // the card colour first — otherwise stale pixels (and the default button
-    // background) bleed around the pill and make it look smudged.
-    let backdrop = CreateSolidBrush(C_CARD);
-    FillRect(hdc, r, backdrop);
-    DeleteObject(backdrop);
-
-    let track = if !enabled {
-        C_OFF_SOFT
-    } else if on {
-        C_ACCENT
-    } else {
-        C_TRACK_OFF
-    };
-    // A true pill: half the height, not the full height (a radius equal to
-    // the height makes the corner arcs overlap and warp the shape).
-    let radius = ((r.bottom - r.top) / 2).max(1);
+/// Paints the pill and knob directly into `hdc` (no antialiasing).
+///
+/// Only used as a fallback when the supersampling surface cannot be created.
+unsafe fn draw_toggle_direct(
+    hdc: isize,
+    r: &RECT,
+    track: u32,
+    knob_color: u32,
+    margin: i32,
+    on: bool,
+) {
+    let height = r.bottom - r.top;
+    let radius = height.max(1);
     let brush = CreateSolidBrush(track);
     let pen = CreatePen(PS_SOLID, 1, track);
     let old_brush = SelectObject(hdc, brush);
@@ -1227,12 +1269,10 @@ unsafe fn draw_toggle(dis: &DRAWITEMSTRUCT) {
     DeleteObject(brush);
     DeleteObject(pen);
 
-    let margin = scale(3);
-    let d = (r.bottom - r.top) - margin * 2;
+    let d = height - margin * 2;
     if d > 0 {
         let kx = if on { r.right - margin - d } else { r.left + margin };
         let ky = r.top + margin;
-        let knob_color = if enabled { C_WHITE } else { C_BTN_BORDER };
         let knob = CreateSolidBrush(knob_color);
         let pen = CreatePen(PS_SOLID, 1, knob_color);
         let old_brush = SelectObject(hdc, knob);
@@ -1243,6 +1283,120 @@ unsafe fn draw_toggle(dis: &DRAWITEMSTRUCT) {
         DeleteObject(knob);
         DeleteObject(pen);
     }
+}
+
+/// Custom on/off switch drawn in the place of the old checkbox.
+unsafe fn draw_toggle(dis: &DRAWITEMSTRUCT) {
+    let hdc = dis.hdc;
+    let r = &dis.rc_item;
+    let on = KEEP_ALIVE_ON.load(Ordering::SeqCst);
+    let enabled = dis.item_state & ODS_DISABLED == 0;
+
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+
+    let track = if !enabled {
+        C_OFF_SOFT
+    } else if on {
+        C_ACCENT
+    } else {
+        C_TRACK_OFF
+    };
+    let knob_color = if enabled { C_WHITE } else { C_BTN_BORDER };
+    let margin = scale(3);
+
+    // GDI's RoundRect/Ellipse produce hard, staircase edges at the 24 px
+    // control size. Render the switch into a 4x top-down DIB and downscale it
+    // with HALFTONE so the pill and the knob get proper antialiasing.
+    let ss = TOGGLE_SS;
+    let sw = w * ss;
+    let sh = h * ss;
+    let bmi = BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: sw,
+            biHeight: -sh, // top-down: row 0 is the top of the surface
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmi_colors: [0],
+    };
+
+    let mem = CreateCompatibleDC(hdc);
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dib = if mem != 0 {
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0)
+    } else {
+        0
+    };
+
+    if mem == 0 || dib == 0 {
+        if mem != 0 {
+            DeleteDC(mem);
+        }
+        draw_toggle_direct(hdc, r, track, knob_color, margin, on);
+        return;
+    }
+
+    let old_bitmap = SelectObject(mem, dib);
+
+    // The owner-draw button never gets a system face, so the whole surface is
+    // primed with the card colour; that also gives the downscale clean pixels
+    // around the rounded ends.
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: sw,
+        bottom: sh,
+    };
+    let backdrop = CreateSolidBrush(C_CARD);
+    FillRect(mem, &area, backdrop);
+    DeleteObject(backdrop);
+
+    let null_pen = GetStockObject(NULL_PEN);
+
+    // A true pill: the corner ellipse is as tall as the track, so its radius
+    // is exactly half the height and the ends are semicircles.
+    let brush = CreateSolidBrush(track);
+    let old_brush = SelectObject(mem, brush);
+    let old_pen = SelectObject(mem, null_pen);
+    RoundRect(mem, 0, 0, sw, sh, sh, sh);
+    SelectObject(mem, old_brush);
+    SelectObject(mem, old_pen);
+    DeleteObject(brush);
+
+    let m = margin * ss;
+    let d = sh - m * 2;
+    if d > 0 {
+        // Concentric with the pill's end cap: the ring stays the same width
+        // all the way around the knob.
+        let kx = if on { sw - m - d } else { m };
+        let ky = m;
+        let knob = CreateSolidBrush(knob_color);
+        let old_brush = SelectObject(mem, knob);
+        let old_pen = SelectObject(mem, null_pen);
+        Ellipse(mem, kx, ky, kx + d, ky + d);
+        SelectObject(mem, old_brush);
+        SelectObject(mem, old_pen);
+        DeleteObject(knob);
+    }
+
+    let old_mode = SetStretchBltMode(hdc, HALFTONE);
+    StretchBlt(hdc, r.left, r.top, w, h, mem, 0, 0, sw, sh, SRCCOPY);
+    SetStretchBltMode(hdc, old_mode);
+
+    SelectObject(mem, old_bitmap);
+    DeleteObject(dib);
+    DeleteDC(mem);
 }
 
 /// Owner-draw row for the shared-folder list: soft folder tile + path.
@@ -1505,7 +1659,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     control(hwnd, "STATIC", "Ping the playlist every 15 s to hold the session.", 0,
         s(LEFT_IN_X), s(TV_Y + 148), s(300), s(16), SS_LEFT, font_small);
     let keep_alive_box = button(hwnd, "", ID_KEEP_ALIVE,
-        s(352), s(TV_Y + 126), s(44), s(24), font);
+        s(356), s(TV_Y + 134), s(44), s(24), font);
     KEEP_ALIVE_HWND.store(keep_alive_box, Ordering::SeqCst);
     EnableWindow(keep_alive_box, if tv_configured { 1 } else { 0 });
 
