@@ -606,7 +606,7 @@ unsafe fn draw_menu_header(hdc: isize, rect: &RECT) {
         );
     }
 
-    let text_x = icon_x + icon_size + scale(12);
+    let text_x = icon_x + icon_size + scale(8);
     let title = APP_NAME
         .get()
         .cloned()
@@ -728,7 +728,7 @@ unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: boo
     };
     draw_action_icon(hdc, row.id, icon_x, icon_y, icon_size, icon_color);
 
-    let label_x = icon_x + icon_size + scale(12);
+    let label_x = icon_x + icon_size + scale(8);
     let label_right = rect.right - scale(16) - if row.checked { scale(22) } else { 0 };
     draw_text(
         hdc,
