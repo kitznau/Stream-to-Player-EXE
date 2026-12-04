@@ -39,7 +39,7 @@ const MB_ICONQUESTION: u32 = 0x00000020;
 const IDYES: i32 = 6;
 
 // Owner-drawn menu surface, authored in 96-DPI logical units.
-const MENU_W: i32 = 300;
+const MENU_W: i32 = 344;
 const MENU_HEADER_H: i32 = 40;
 const MENU_STATUS_H: i32 = 28;
 const MENU_ACTION_H: i32 = 32;
@@ -657,7 +657,7 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
     draw_status_dot(hdc, rect.left + pad + scale(4), mid, row.dot);
 
     let detail_w =
-        text_width(hdc, MENU_FONT_SMALL.load(Ordering::Relaxed), &row.detail).min(scale(190));
+        text_width(hdc, MENU_FONT_SMALL.load(Ordering::Relaxed), &row.detail).min(scale(204));
     let detail_left = rect.right - pad - detail_w;
     let label_left = rect.left + pad + scale(18);
     let label_right = (detail_left - scale(10)).max(label_left);
@@ -804,6 +804,17 @@ fn build_menu_rows() -> Vec<MenuRow> {
             }
         })
         .unwrap_or_default();
+    let lan_ip = cfg
+        .as_ref()
+        .map(|c| c.computer_ip.trim().to_string())
+        .filter(|ip| !ip.is_empty())
+        .unwrap_or_else(crate::config::detect_lan_ip);
+    let folder_count = cfg.as_ref().map(|c| c.media_folders.len()).unwrap_or(0);
+    let folder_text = match folder_count {
+        0 => "no folders".to_string(),
+        1 => "1 folder".to_string(),
+        n => format!("{n} folders"),
+    };
 
     let mut rows = Vec::with_capacity(10);
     rows.push(MenuRow {
@@ -831,7 +842,7 @@ fn build_menu_rows() -> Vec<MenuRow> {
     rows.push(MenuRow {
         kind: RowKind::Status,
         id: ID_TRAY_TV,
-        label: "TV".to_string(),
+        label: "TV target".to_string(),
         detail: tv_detail,
         dot: tv_dot,
         checked: false,
@@ -839,8 +850,13 @@ fn build_menu_rows() -> Vec<MenuRow> {
     rows.push(MenuRow {
         kind: RowKind::Status,
         id: ID_TRAY_PLAYER,
-        label: "Player".to_string(),
-        detail: if player_active { "playing" } else { "idle" }.to_string(),
+        label: "Playback".to_string(),
+        detail: if player_active {
+            "playing"
+        } else {
+            "nothing playing"
+        }
+        .to_string(),
         dot: if player_active {
             DotKind::Busy
         } else {
@@ -856,7 +872,7 @@ fn build_menu_rows() -> Vec<MenuRow> {
     let (proxy_detail, proxy_dot) = if proxy_session {
         (
             match proxy_port {
-                Some(p) => format!("streaming · :{p}"),
+                Some(p) => format!("streaming · {lan_ip}:{p}"),
                 None => "streaming".to_string(),
             },
             DotKind::Busy,
@@ -864,27 +880,7 @@ fn build_menu_rows() -> Vec<MenuRow> {
     } else if proxy_server {
         (
             match proxy_port {
-                Some(p) => format!("idle · :{p}"),
-                None => "idle".to_string(),
-            },
-            DotKind::Active,
-        )
-    } else {
-        ("off".to_string(), DotKind::Idle)
-    };
-    rows.push(MenuRow {
-        kind: RowKind::Status,
-        id: ID_TRAY_PROXY,
-        label: "Proxy".to_string(),
-        detail: proxy_detail,
-        dot: proxy_dot,
-        checked: false,
-    });
-
-    let (dlna_detail, dlna_dot) = if dlna_server {
-        (
-            match crate::mediaserver::http_port() {
-                Some(p) => format!("ready · :{p}"),
+                Some(p) => format!("ready · {lan_ip}:{p}"),
                 None => "ready".to_string(),
             },
             DotKind::Active,
@@ -894,8 +890,28 @@ fn build_menu_rows() -> Vec<MenuRow> {
     };
     rows.push(MenuRow {
         kind: RowKind::Status,
+        id: ID_TRAY_PROXY,
+        label: "Streaming".to_string(),
+        detail: proxy_detail,
+        dot: proxy_dot,
+        checked: false,
+    });
+
+    let (dlna_detail, dlna_dot) = if dlna_server {
+        (
+            match crate::mediaserver::http_port() {
+                Some(p) => format!("{folder_text} · {lan_ip}:{p}"),
+                None => folder_text,
+            },
+            DotKind::Active,
+        )
+    } else {
+        ("off".to_string(), DotKind::Idle)
+    };
+    rows.push(MenuRow {
+        kind: RowKind::Status,
         id: ID_TRAY_DLNA,
-        label: "DLNA".to_string(),
+        label: "Media server".to_string(),
         detail: dlna_detail,
         dot: dlna_dot,
         checked: false,
