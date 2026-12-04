@@ -55,8 +55,6 @@ static KEEP_ALIVE_ON: AtomicBool = AtomicBool::new(false);
 static WINDOW_ICON_BIG: AtomicIsize = AtomicIsize::new(0);
 /// Header-band icon, extracted at the exact size it is drawn at (see
 /// `apply_window_chrome`) so it never gets bitmap-stretched.
-static WINDOW_ICON_HEADER: AtomicIsize = AtomicIsize::new(0);
-static FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
 static FONT_HEADING: AtomicIsize = AtomicIsize::new(0);
 static FONT_BODY: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
@@ -195,7 +193,6 @@ const ODS_DISABLED: u32 = 0x0004;
 const ODS_FOCUS: u32 = 0x0010;
 const DT_CENTER: u32 = 0x00000001;
 const DT_LEFT: u32 = 0x00000000;
-const DT_RIGHT: u32 = 0x00000002;
 const DT_VCENTER: u32 = 0x00000004;
 const DT_SINGLELINE: u32 = 0x00000020;
 const DT_NOPREFIX: u32 = 0x00000800;
@@ -241,9 +238,8 @@ const C_FOLDER_FRONT: u32 = 0x0072DAFF; // #FFDA72 — front panel
 // left, the shared-media library on the right. Contextual actions live inside
 // their own card, so the footer only carries global state and the save action.
 const CLIENT_W: i32 = 760;
-const CLIENT_H: i32 = 584;
+const CLIENT_H: i32 = 512;
 
-const HEADER_H: i32 = 76;
 const PAGE_PAD: i32 = 24;
 
 const LEFT_X: i32 = 24;
@@ -251,11 +247,11 @@ const LEFT_W: i32 = 392;
 const RIGHT_X: i32 = 436;
 const RIGHT_W: i32 = 300;
 
-const NET_Y: i32 = 96;
+const NET_Y: i32 = 24;
 const NET_H: i32 = 186;
-const TV_Y: i32 = 298;
+const TV_Y: i32 = 226;
 const TV_H: i32 = 188;
-const MEDIA_Y: i32 = 96;
+const MEDIA_Y: i32 = 24;
 
 const CARD_PAD: i32 = 16;
 const LEFT_IN_X: i32 = LEFT_X + CARD_PAD; // 40
@@ -263,14 +259,14 @@ const LEFT_IN_R: i32 = LEFT_X + LEFT_W - CARD_PAD; // 400
 const RIGHT_IN_X: i32 = RIGHT_X + CARD_PAD; // 452
 const RIGHT_IN_W: i32 = RIGHT_W - CARD_PAD * 2; // 268
 
-const FOOTER_LINE_Y: i32 = 512;
-const BTN_Y: i32 = 524;
+const FOOTER_LINE_Y: i32 = 440;
+const BTN_Y: i32 = 452;
 const BTN_H: i32 = 40;
 // Once Register is hidden, Startup slides here so the two remaining footer
 // buttons stay an 8 px-tight, right-aligned cluster (Save starts at 608).
 const AUTOSTART_REGISTERED_X: i32 = 468;
 
-const MEDIA_LIST_Y: i32 = 160;
+const MEDIA_LIST_Y: i32 = 88;
 const MEDIA_ROW_H: i32 = 40;
 const MEDIA_BTN_H: i32 = 36;
 
@@ -494,29 +490,6 @@ extern "system" {
     fn EnableWindow(hWnd: isize, bEnable: i32) -> i32;
     fn IsWindow(hWnd: isize) -> i32;
     fn DestroyIcon(hIcon: isize) -> i32;
-    /// Extracts an icon from a file at a specific pixel size; used for the
-    /// header mark, which must not be scaled up from the 32 px system frame.
-    fn PrivateExtractIconsW(
-        lpszFile: *const u16,
-        nIconIndex: u32,
-        cxDesired: i32,
-        cyDesired: i32,
-        phicon: *mut isize,
-        piconid: *mut u32,
-        nIcons: u32,
-        flags: u32,
-    ) -> u32;
-    fn DrawIconEx(
-        hdc: isize,
-        xLeft: i32,
-        yTop: i32,
-        hIcon: isize,
-        cxWidth: i32,
-        cyWidth: i32,
-        istepIfAniCur: u32,
-        hbrFlickerFreeDraw: isize,
-        diFlags: u32,
-    ) -> i32;
     fn SetTimer(
         hWnd: isize,
         nIDEvent: usize,
@@ -696,30 +669,6 @@ unsafe fn apply_window_chrome(hwnd: isize) {
                 SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
                 WINDOW_ICONS.lock().unwrap().push(small);
             }
-        }
-
-        // The header draws its mark at a fixed art-box size, so ask for the
-        // icon at exactly that size. `ExtractIconExW` only hands back the
-        // 32 px system frame, which looked blurry once blown up to 44+ px;
-        // `PrivateExtractIconsW` picks the matching 48 px frame from the
-        // multi-resolution icon instead, giving a 1:1 draw.
-        let icon_size = scale(48);
-        let mut header = 0isize;
-        let mut icon_id = 0u32;
-        if PrivateExtractIconsW(
-            path.as_ptr(),
-            0,
-            icon_size,
-            icon_size,
-            &mut header,
-            &mut icon_id,
-            1,
-            0,
-        ) > 0
-            && header != 0
-        {
-            WINDOW_ICON_HEADER.store(header, Ordering::SeqCst);
-            WINDOW_ICONS.lock().unwrap().push(header);
         }
     }
 
@@ -1592,7 +1541,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     let x = ((screen_w - win_w) / 2).max(0);
     let y = ((screen_h - win_h) / 2).max(0);
 
-    let title = to_wide("Stream to Player");
+    let title = to_wide("Stream to Player - Settings");
     let hwnd = CreateWindowExW(
         WS_EX_COMPOSITED,
         class_name.as_ptr(),
@@ -1615,13 +1564,11 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
 
     apply_window_chrome(hwnd);
 
-    let font_title = make_font(13, true);
     let font_heading = make_font(10, true);
     let font = make_font(9, false);
     let font_semibold = make_font(9, true);
     let font_small = make_font(8, false);
 
-    FONT_TITLE.store(font_title, Ordering::SeqCst);
     FONT_HEADING.store(font_heading, Ordering::SeqCst);
     FONT_BODY.store(font, Ordering::SeqCst);
     FONT_SMALL.store(font_small, Ordering::SeqCst);
@@ -1792,118 +1739,10 @@ unsafe extern "system" fn settings_window_proc(
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
 
-            // Page background.
+            // Page background. The window caption already carries the app name,
+            // so the old in-window branded header is gone.
             FillRect(hdc, &rc, BRUSH_BODY.load(Ordering::SeqCst));
-
-            // Branded header band.
-            let header = RECT {
-                left: 0,
-                top: 0,
-                right: rc.right,
-                bottom: scale(HEADER_H),
-            };
-            FillRect(hdc, &header, BRUSH_WHITE.load(Ordering::SeqCst));
-            hline(
-                hdc,
-                rc.left,
-                rc.right,
-                scale(HEADER_H) - scale(1).max(1),
-                C_BORDER,
-            );
-
-            // App mark + wordmark. The header icon is extracted at exactly
-            // this art-box size, so the blit is 1:1 and stays crisp.
-            let icon = WINDOW_ICON_HEADER.load(Ordering::SeqCst);
-            let icon = if icon != 0 {
-                icon
-            } else {
-                WINDOW_ICON_BIG.load(Ordering::SeqCst)
-            };
-            if icon != 0 {
-                DrawIconEx(
-                    hdc,
-                    scale(PAGE_PAD),
-                    scale(16),
-                    icon,
-                    scale(48),
-                    scale(48),
-                    0,
-                    0,
-                    3,
-                );
-            } else {
-                let tile = CreateSolidBrush(C_ACCENT);
-                let pen = CreatePen(PS_SOLID, 1, C_ACCENT);
-                let old_brush = SelectObject(hdc, tile);
-                let old_pen = SelectObject(hdc, pen);
-                RoundRect(
-                    hdc,
-                    scale(PAGE_PAD),
-                    scale(16),
-                    scale(PAGE_PAD + 48),
-                    scale(64),
-                    scale(13),
-                    scale(13),
-                );
-                SelectObject(hdc, old_brush);
-                SelectObject(hdc, old_pen);
-                DeleteObject(tile);
-                DeleteObject(pen);
-            }
-
             SetBkMode(hdc, TRANSPARENT);
-            let old_font = SelectObject(hdc, FONT_TITLE.load(Ordering::SeqCst));
-            SetTextColor(hdc, C_TEXT);
-            let title = to_wide("Stream to Player");
-            let mut title_rc = RECT {
-                left: scale(PAGE_PAD + 58),
-                top: scale(14),
-                right: rc.right - scale(180),
-                bottom: scale(42),
-            };
-            DrawTextW(
-                hdc,
-                title.as_ptr(),
-                -1,
-                &mut title_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            SelectObject(hdc, FONT_SMALL.load(Ordering::SeqCst));
-            SetTextColor(hdc, C_MUTED);
-            let subtitle = to_wide("Settings");
-            let mut subtitle_rc = RECT {
-                left: scale(PAGE_PAD + 58),
-                top: scale(40),
-                right: rc.right - scale(180),
-                bottom: scale(60),
-            };
-            DrawTextW(
-                hdc,
-                subtitle.as_ptr(),
-                -1,
-                &mut subtitle_rc,
-                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            // Version on the far right.
-            let version = to_wide(&format!("Version {}", env!("CARGO_PKG_VERSION")));
-            let mut version_rc = RECT {
-                left: scale(CLIENT_W - 200),
-                top: scale(28),
-                right: scale(CLIENT_W - PAGE_PAD),
-                bottom: scale(46),
-            };
-            DrawTextW(
-                hdc,
-                version.as_ptr(),
-                -1,
-                &mut version_rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            if old_font != 0 {
-                SelectObject(hdc, old_font);
-            }
 
             // Cards.
             card(
@@ -2289,8 +2128,6 @@ unsafe extern "system" fn settings_window_proc(
             MEDIA_REMOVE_HWND.store(0, Ordering::SeqCst);
             KEEP_ALIVE_HWND.store(0, Ordering::SeqCst);
             WINDOW_ICON_BIG.store(0, Ordering::SeqCst);
-            WINDOW_ICON_HEADER.store(0, Ordering::SeqCst);
-            FONT_TITLE.store(0, Ordering::SeqCst);
             FONT_HEADING.store(0, Ordering::SeqCst);
             FONT_BODY.store(0, Ordering::SeqCst);
             FONT_SMALL.store(0, Ordering::SeqCst);
