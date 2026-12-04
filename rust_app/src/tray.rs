@@ -39,7 +39,7 @@ const MB_ICONQUESTION: u32 = 0x00000020;
 const IDYES: i32 = 6;
 
 // Owner-drawn menu surface, authored in 96-DPI logical units.
-const MENU_W: i32 = 344;
+const MENU_W: i32 = 312;
 const MENU_HEADER_H: i32 = 40;
 const MENU_STATUS_H: i32 = 28;
 const MENU_ACTION_H: i32 = 32;
@@ -656,8 +656,14 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
     let mid = rect.top + (rect.bottom - rect.top) / 2;
     draw_status_dot(hdc, rect.left + pad + scale(4), mid, row.dot);
 
-    let detail_w =
-        text_width(hdc, MENU_FONT_SMALL.load(Ordering::Relaxed), &row.detail).min(scale(204));
+    // The label keeps its natural width; a long media title is ellipsized
+    // instead of squeezing "Media server" into an unreadable stub.
+    let label_w = text_width(hdc, MENU_FONT_BODY.load(Ordering::Relaxed), &row.label);
+    let max_detail = (rect.right - rect.left - pad * 2 - scale(18) - label_w - scale(10))
+        .max(scale(48));
+    let detail_w = text_width(hdc, MENU_FONT_SMALL.load(Ordering::Relaxed), &row.detail)
+        .min(scale(204))
+        .min(max_detail);
     let detail_left = rect.right - pad - detail_w;
     let label_left = rect.left + pad + scale(18);
     let label_right = (detail_left - scale(10)).max(label_left);
@@ -782,6 +788,11 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
     }
 }
 
+/// Collapses newlines and repeated spaces so a media title stays on one line.
+fn clean_title(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Builds the menu model from live state. The owner-draw callbacks look rows up
 /// by their index, so the model must stay alive until `TrackPopupMenu` returns.
 fn build_menu_rows() -> Vec<MenuRow> {
@@ -791,6 +802,26 @@ fn build_menu_rows() -> Vec<MenuRow> {
     let proxy_server = crate::hls_proxy::proxy_active() || beacon.proxy_server;
     let dlna_server = crate::mediaserver::is_running() || beacon.dlna;
     let remux_active = crate::mkv_remux::remux_active() || beacon.remux;
+    // Green only when the TV actually answered a SOAP request (the poller
+    // refreshes this every minute, the cast keepalive every ten seconds).
+    let tv_link = crate::dlna::is_dlna_available() || beacon.tv_link;
+    // Prefer the in-process value: the beacon can lag by up to two seconds.
+    let playback_title = {
+        let local = crate::status::playback_title();
+        if local.is_empty() {
+            clean_title(&beacon.playback_title)
+        } else {
+            clean_title(&local)
+        }
+    };
+    let stream_title = {
+        let local = crate::status::stream_title();
+        if local.is_empty() {
+            clean_title(&beacon.stream_title)
+        } else {
+            clean_title(&local)
+        }
+    };
 
     let cfg = read_config();
     let registered = cfg.as_ref().map(|c| c.firefox_registered).unwrap_or(false);
@@ -836,8 +867,10 @@ fn build_menu_rows() -> Vec<MenuRow> {
 
     let (tv_detail, tv_dot) = if tv_name.is_empty() {
         ("not selected".to_string(), DotKind::Idle)
-    } else {
+    } else if tv_link {
         (tv_name, DotKind::Active)
+    } else {
+        (tv_name, DotKind::Idle)
     };
     rows.push(MenuRow {
         kind: RowKind::Status,
@@ -852,11 +885,14 @@ fn build_menu_rows() -> Vec<MenuRow> {
         id: ID_TRAY_PLAYER,
         label: "Playback".to_string(),
         detail: if player_active {
-            "playing"
+            if playback_title.is_empty() {
+                "playing".to_string()
+            } else {
+                playback_title
+            }
         } else {
-            "nothing playing"
-        }
-        .to_string(),
+            "nothing playing".to_string()
+        },
         dot: if player_active {
             DotKind::Busy
         } else {
@@ -870,13 +906,15 @@ fn build_menu_rows() -> Vec<MenuRow> {
     // listener, the text distinguishes an idle server from an active stream.
     let proxy_port = crate::hls_proxy::proxy_port();
     let (proxy_detail, proxy_dot) = if proxy_session {
-        (
+        let detail = if stream_title.is_empty() {
             match proxy_port {
                 Some(p) => format!("streaming · {lan_ip}:{p}"),
                 None => "streaming".to_string(),
-            },
-            DotKind::Busy,
-        )
+            }
+        } else {
+            stream_title
+        };
+        (detail, DotKind::Busy)
     } else if proxy_server {
         (
             match proxy_port {

@@ -266,6 +266,10 @@ async fn handle_action(
             match cmd.spawn() {
                 Ok(child) => {
                     let pid = players.register(child);
+                    // Remember what is playing so the tray can show its name.
+                    crate::status::set_playback_title(
+                        title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+                    );
                     if let Some(dir) = sub_temp_dir {
                         let registry = players.clone();
                         std::thread::spawn(move || {
@@ -285,6 +289,9 @@ async fn handle_action(
         "stopPlayer" => {
             let pid = msg.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
             let stopped = pid.map(|p| players.stop(p)).unwrap_or(false);
+            if stopped {
+                crate::status::set_playback_title(None);
+            }
             serde_json::json!({ "success": true, "stopped": stopped })
         }
 
@@ -384,10 +391,25 @@ async fn handle_action(
         "dlnaCast" => {
             let cast_url = msg.get("castUrl").and_then(|v| v.as_str()).unwrap_or_default();
             let title = msg.get("title").and_then(|v| v.as_str()).unwrap_or("Video");
-            dlna_cast(&cfg_mgr, cast_url.to_string(), title, None).await
+            let result = dlna_cast(&cfg_mgr, cast_url.to_string(), title, None).await;
+            if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                // The TV accepted the cast; this is the name shown in the tray.
+                let clean = title.trim();
+                crate::status::set_stream_title(
+                    (!clean.is_empty() && !clean.eq_ignore_ascii_case("video"))
+                        .then(|| clean.to_string()),
+                );
+            }
+            result
         }
 
-        "dlnaStop" => dlna_stop(&cfg_mgr).await,
+        "dlnaStop" => {
+            let result = dlna_stop(&cfg_mgr).await;
+            if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                crate::status::set_stream_title(None);
+            }
+            result
+        }
 
         "dlnaGetTransportState" => dlna_get_transport_state(&cfg_mgr).await,
 
@@ -411,6 +433,9 @@ async fn handle_action(
                 .unwrap_or(cfg_mgr.get().await.keep_alive_playback);
             proxy.set_keep_alive(keep_alive).await;
             proxy.new_session(url, Some(clean_headers(msg.get("browserHeaders")))).await;
+            // Clear the previous cast's name. `dlnaCast` normally follows with
+            // the real title; a direct file URL still gets a usable filename.
+            crate::status::set_stream_title(title_from_url(url));
             crate::hls_proxy::set_proxy_session(true);
             serde_json::json!({ "success": true, "proxyUrl": proxy.url_for(url).await })
         }
@@ -418,6 +443,7 @@ async fn handle_action(
         "stopHLSProxy" => {
             // Python's HLSProxy.stop(): close the listener and drop the session.
             proxy.stop().await;
+            crate::status::set_stream_title(None);
             // A loopback-only host shares one listener between /echo and /proxy,
             // so bring the listener back for the liveness endpoint.
             if crate::hls_proxy::is_loopback_ip(&cfg_mgr.get().await.computer_ip) {
@@ -510,6 +536,19 @@ fn as_int(value: Option<&Value>) -> Option<u64> {
         Value::String(s) => s.trim().parse::<u64>().ok(),
         _ => None,
     }
+}
+
+/// Best-effort display name from a stream URL, used until `dlnaCast` supplies
+/// the real title. Playlist endpoints (`index.m3u8`, …) carry no useful name.
+fn title_from_url(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let segment = without_query.rsplit('/').find(|s| !s.is_empty())?;
+    let decoded = percent_decode(segment);
+    let name = decoded.trim();
+    if name.is_empty() || name.to_ascii_lowercase().ends_with(".m3u8") {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Decodes percent-escapes (but keeps '+' literal, unlike form encoding).

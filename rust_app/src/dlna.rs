@@ -514,6 +514,8 @@ pub async fn dlna_cast(
     
     // Start keepalive if cast was successful
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // The TV just accepted a SOAP command, so the tray may show it as linked.
+        set_dlna_available(true);
         start_keepalive_for_target(&ctrl_url).await;
     }
     
@@ -548,8 +550,11 @@ pub async fn dlna_stop(cfg_mgr: &ConfigManager) -> serde_json::Value {
         Err(e) => serde_json::json!({ "success": false, "error": e.to_string() }),
     };
     
-    // Stop keepalive
+    // Stop keepalive. A successful Stop also proves the TV is still reachable.
     stop_keepalive_for_current(cfg_mgr).await;
+    if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        set_dlna_available(true);
+    }
     
     result
 }
@@ -566,6 +571,7 @@ pub async fn dlna_get_transport_state(cfg_mgr: &ConfigManager) -> serde_json::Va
     let body = r#"<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo>"#;
     match call_soap(&ctrl_url, "GetTransportInfo", body, 5).await {
         Ok(resp) => {
+            set_dlna_available(true);
             let state = XML_STATE_RE
                 .captures(&resp)
                 .and_then(|c| c.get(1))
@@ -573,7 +579,10 @@ pub async fn dlna_get_transport_state(cfg_mgr: &ConfigManager) -> serde_json::Va
                 .unwrap_or_else(|| "UNKNOWN".to_string());
             serde_json::json!({ "success": true, "state": state })
         }
-        Err(e) => serde_json::json!({ "success": false, "error": e.to_string(), "state": "UNKNOWN" }),
+        Err(e) => {
+            set_dlna_available(false);
+            serde_json::json!({ "success": false, "error": e.to_string(), "state": "UNKNOWN" })
+        }
     }
 }
 
@@ -588,10 +597,12 @@ pub fn start_keepalive(ctrl_url: String) -> tokio::task::JoinHandle<()> {
             let body = r#"<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo>"#;
             match call_soap(&ctrl_url, "GetTransportInfo", body, 5).await {
                 Ok(resp) => {
+                    set_dlna_available(true);
                     if let Some(caps) = XML_STATE_RE.captures(&resp) {
                         if let Some(state_match) = caps.get(1) {
                             let state = state_match.as_str();
-                            // Stop keepalive if stream has ended
+                            // Stop keepalive if stream has ended. The TV still
+                            // answered, so it stays "linked" in the tray.
                             if state == "STOPPED" || state == "END_OF_MEDIA" || state == "NO_MEDIA_PRESENT" {
                                 break;
                             }
@@ -600,6 +611,7 @@ pub fn start_keepalive(ctrl_url: String) -> tokio::task::JoinHandle<()> {
                 }
                 Err(_) => {
                     // If we can't reach the device, stop keepalive
+                    set_dlna_available(false);
                     break;
                 }
             }
@@ -647,7 +659,11 @@ pub async fn stop_keepalive_for_current(cfg_mgr: &ConfigManager) {
     }
 }
 
-/// Background recurring worker that verifies DLNA connectivity every 15 minutes.
+/// Background worker that keeps the tray's TV link indicator honest.
+///
+/// A minute is short enough that turning the TV on or off is reflected while
+/// the user is looking at the tray, and a single GetTransportInfo request per
+/// minute is negligible on a LAN.
 pub fn start_dlna_poller(cfg_mgr: ConfigManager) {
     tokio::spawn(async move {
         loop {
@@ -655,7 +671,7 @@ pub fn start_dlna_poller(cfg_mgr: ConfigManager) {
             if !cfg.dlna_control_url.is_empty() {
                 check_dlna_availability(&cfg.dlna_control_url).await;
             }
-            tokio::time::sleep(Duration::from_secs(900)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 }
