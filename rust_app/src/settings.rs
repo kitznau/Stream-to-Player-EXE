@@ -238,35 +238,38 @@ const C_FOLDER_FRONT: u32 = 0x0072DAFF; // #FFDA72 — front panel
 // left, the shared-media library on the right. Contextual actions live inside
 // their own card, so the footer only carries global state and the save action.
 const CLIENT_W: i32 = 760;
-const CLIENT_H: i32 = 512;
+const CLIENT_H: i32 = 496;
 
-const PAGE_PAD: i32 = 24;
+const PAGE_PAD: i32 = 20;
 
-const LEFT_X: i32 = 24;
+const LEFT_X: i32 = 20;
 const LEFT_W: i32 = 392;
-const RIGHT_X: i32 = 436;
-const RIGHT_W: i32 = 300;
+const RIGHT_X: i32 = 428;
+const RIGHT_W: i32 = 312;
 
-const NET_Y: i32 = 24;
+const NET_Y: i32 = 20;
 const NET_H: i32 = 186;
-const TV_Y: i32 = 226;
+const TV_Y: i32 = 222;
 const TV_H: i32 = 188;
-const MEDIA_Y: i32 = 24;
+const MEDIA_Y: i32 = 20;
 
 const CARD_PAD: i32 = 16;
-const LEFT_IN_X: i32 = LEFT_X + CARD_PAD; // 40
-const LEFT_IN_R: i32 = LEFT_X + LEFT_W - CARD_PAD; // 400
-const RIGHT_IN_X: i32 = RIGHT_X + CARD_PAD; // 452
-const RIGHT_IN_W: i32 = RIGHT_W - CARD_PAD * 2; // 268
+const LEFT_IN_X: i32 = LEFT_X + CARD_PAD; // 36
+const LEFT_IN_R: i32 = LEFT_X + LEFT_W - CARD_PAD; // 396
+const RIGHT_IN_X: i32 = RIGHT_X + CARD_PAD; // 444
+const RIGHT_IN_W: i32 = RIGHT_W - CARD_PAD * 2; // 280
 
-const FOOTER_LINE_Y: i32 = 440;
-const BTN_Y: i32 = 452;
+// Both dashboard columns share this height, so the media card no longer ends
+// half-way down the window and leaves a dead quadrant on the right.
+const LEFT_COL_H: i32 = TV_Y + TV_H - NET_Y; // 390
+const FOOTER_LINE_Y: i32 = NET_Y + LEFT_COL_H + 16; // 426
+const BTN_Y: i32 = FOOTER_LINE_Y + 10; // 436
 const BTN_H: i32 = 40;
 // Once Register is hidden, Startup slides here so the two remaining footer
-// buttons stay an 8 px-tight, right-aligned cluster (Save starts at 608).
-const AUTOSTART_REGISTERED_X: i32 = 468;
+// buttons stay an 8 px-tight, right-aligned cluster (Save starts at 612).
+const AUTOSTART_REGISTERED_X: i32 = 472;
 
-const MEDIA_LIST_Y: i32 = 88;
+const MEDIA_LIST_Y: i32 = MEDIA_Y + 64; // 84
 const MEDIA_ROW_H: i32 = 40;
 const MEDIA_BTN_H: i32 = 36;
 
@@ -297,9 +300,9 @@ fn tv_card_height(rows: i32) -> i32 {
 /// borderless strip centred inside it, because a single-line EDIT always draws
 /// its text at the very top of its own client area.
 const FIELD_BOXES: [(i32, i32, i32, i32, i32); 3] = [
-    (ID_IP, 40, NET_Y + 76, 300, 32),
-    (ID_DLNA_HOST, 40, NET_Y + 138, 210, 32),
-    (ID_DLNA_PORT, 258, NET_Y + 138, 84, 32),
+    (ID_IP, LEFT_IN_X, NET_Y + 76, 300, 32),
+    (ID_DLNA_HOST, LEFT_IN_X, NET_Y + 138, 210, 32),
+    (ID_DLNA_PORT, LEFT_IN_X + 218, NET_Y + 138, 84, 32),
 ];
 
 #[repr(C)]
@@ -713,13 +716,13 @@ unsafe fn refresh_media_empty() {
 /// Media-area geometry in logical units for a given folder count:
 /// `(list frame height, action button top, whole card height)`.
 ///
-/// The list shows one row per folder, capped at six, so the card hugs its
-/// content instead of reserving space for a list that may never fill it.
-fn media_geometry(folder_count: i32) -> (i32, i32, i32) {
-    let rows = folder_count.clamp(1, 6);
-    let list_frame_h = rows * MEDIA_ROW_H + 16;
-    let btn_top = MEDIA_LIST_Y + list_frame_h + 16;
-    let media_card_h = btn_top + MEDIA_BTN_H + 16 - MEDIA_Y;
+/// The card matches the left column height and the list stretches to fill it,
+/// so the two halves of the dashboard end on the same line. Folders beyond the
+/// visible rows scroll inside that frame.
+fn media_geometry(_folder_count: i32) -> (i32, i32, i32) {
+    let media_card_h = LEFT_COL_H;
+    let btn_top = MEDIA_Y + media_card_h - CARD_PAD - MEDIA_BTN_H;
+    let list_frame_h = btn_top - 16 - MEDIA_LIST_Y;
     (list_frame_h, btn_top, media_card_h)
 }
 
@@ -775,7 +778,7 @@ unsafe fn layout_media_area(hwnd: isize) {
 
     for (handle, x) in [
         (MEDIA_ADD_HWND.load(Ordering::SeqCst), RIGHT_IN_X),
-        (MEDIA_REMOVE_HWND.load(Ordering::SeqCst), RIGHT_IN_X + 138),
+        (MEDIA_REMOVE_HWND.load(Ordering::SeqCst), RIGHT_IN_X + 144),
     ] {
         if handle != 0 {
             SetWindowPos(
@@ -783,7 +786,7 @@ unsafe fn layout_media_area(hwnd: isize) {
                 0,
                 scale(x),
                 scale(btn_top),
-                scale(130),
+                scale(136),
                 scale(MEDIA_BTN_H),
                 SWP_NOZORDER,
             );
@@ -1593,15 +1596,15 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
 
     control(hwnd, "STATIC", "Computer IP", 0,
         s(LEFT_IN_X), s(NET_Y + 58), s(200), s(18), SS_LEFT, font);
-    let ip_edit = field(hwnd, ID_IP, s(40), s(NET_Y + 76), s(300), s(32), font, line_h);
+    let ip_edit = field(hwnd, ID_IP, s(LEFT_IN_X), s(NET_Y + 76), s(300), s(32), font, line_h);
     button(hwnd, "Detect", ID_AUTO_IP, s(LEFT_IN_R - 52), s(NET_Y + 76), s(52), s(32), font);
 
     control(hwnd, "STATIC", "DLNA host", 0,
         s(LEFT_IN_X), s(NET_Y + 120), s(200), s(18), SS_LEFT, font);
     control(hwnd, "STATIC", "Port", 0,
-        s(258), s(NET_Y + 120), s(84), s(18), SS_LEFT, font);
-    let host_edit = field(hwnd, ID_DLNA_HOST, s(40), s(NET_Y + 138), s(210), s(32), font, line_h);
-    let port_edit = field(hwnd, ID_DLNA_PORT, s(258), s(NET_Y + 138), s(84), s(32), font, line_h);
+        s(LEFT_IN_X + 218), s(NET_Y + 120), s(84), s(18), SS_LEFT, font);
+    let host_edit = field(hwnd, ID_DLNA_HOST, s(LEFT_IN_X), s(NET_Y + 138), s(210), s(32), font, line_h);
+    let port_edit = field(hwnd, ID_DLNA_PORT, s(LEFT_IN_X + 218), s(NET_Y + 138), s(84), s(32), font, line_h);
 
     // ── TV card ───────────────────────────────────────────────────────────
     control(hwnd, "STATIC", "Television", ID_SEC_TV,
@@ -1611,7 +1614,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     control(hwnd, "STATIC", "Device", 0,
         s(LEFT_IN_X), s(TV_Y + 58), s(200), s(18), SS_LEFT, font);
     control(hwnd, "STATIC", "", ID_DEVICE,
-        s(56), s(TV_Y + 80), s(216), s(32), SS_LEFT | SS_CENTERIMAGE, font_semibold);
+        s(LEFT_IN_X + 16), s(TV_Y + 80), s(216), s(32), SS_LEFT | SS_CENTERIMAGE, font_semibold);
     button(hwnd, "Find TV", ID_FIND_TV, s(LEFT_IN_R - 104), s(TV_Y + 76), s(104), s(40), font);
 
     control(hwnd, "STATIC", "Keep-alive playback", 0,
@@ -1619,7 +1622,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     control(hwnd, "STATIC", "Ping the playlist every 15 s to hold the session.", 0,
         s(LEFT_IN_X), s(TV_Y + 148), s(300), s(16), SS_LEFT, font_small);
     let keep_alive_box = button(hwnd, "", ID_KEEP_ALIVE,
-        s(356), s(TV_Y + 134), s(44), s(24), font);
+        s(LEFT_IN_R - 44), s(TV_Y + 134), s(44), s(24), font);
     KEEP_ALIVE_HWND.store(keep_alive_box, Ordering::SeqCst);
     EnableWindow(keep_alive_box, if tv_configured { 1 } else { 0 });
 
@@ -1654,9 +1657,9 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
         SS_CENTER | SS_CENTERIMAGE, font_small);
 
     let add_btn = button(hwnd, "Add folder", ID_ADD_FOLDER,
-        s(RIGHT_IN_X), s(btn_top), s(130), s(MEDIA_BTN_H), font);
+        s(RIGHT_IN_X), s(btn_top), s(136), s(MEDIA_BTN_H), font);
     let remove_btn = button(hwnd, "Remove", ID_REMOVE_FOLDER,
-        s(RIGHT_IN_X + 138), s(btn_top), s(130), s(MEDIA_BTN_H), font);
+        s(RIGHT_IN_X + 144), s(btn_top), s(136), s(MEDIA_BTN_H), font);
     MEDIA_ADD_HWND.store(add_btn, Ordering::SeqCst);
     MEDIA_REMOVE_HWND.store(remove_btn, Ordering::SeqCst);
 
@@ -1673,16 +1676,16 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     // C:\...") used to wrap, and the second line was clipped away — which is
     // what made the status line look glitched.
     control(hwnd, "STATIC", "", ID_STATUS,
-        s(PAGE_PAD), s(533), s(330), s(18), SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, font_small);
+        s(PAGE_PAD), s(BTN_Y + 10), s(330), s(20), SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, font_small);
 
     let autostart_label = if crate::firefox::is_autostart_enabled() {
         "Startup: ON"
     } else {
         "Startup: OFF"
     };
-    button(hwnd, autostart_label, ID_AUTOSTART, s(356), s(BTN_Y), s(132), s(BTN_H), font);
-    button(hwnd, "Register", ID_REGISTER, s(496), s(BTN_Y), s(104), s(BTN_H), font);
-    button(hwnd, "Save changes", ID_SAVE, s(608), s(BTN_Y), s(128), s(BTN_H), font_semibold);
+    button(hwnd, autostart_label, ID_AUTOSTART, s(360), s(BTN_Y), s(132), s(BTN_H), font);
+    button(hwnd, "Register", ID_REGISTER, s(500), s(BTN_Y), s(104), s(BTN_H), font);
+    button(hwnd, "Save changes", ID_SAVE, s(612), s(BTN_Y), s(128), s(BTN_H), font_semibold);
     // Registering the native host is a one-shot task: once it has happened
     // the button only clutters the footer, so hide it right away.
     if cfg.firefox_registered {
@@ -1795,9 +1798,9 @@ unsafe extern "system" fn settings_window_proc(
             // Field-like surface behind the TV device name.
             card(
                 hdc,
-                scale(40),
+                scale(LEFT_IN_X),
                 scale(TV_Y + 76),
-                scale(288),
+                scale(LEFT_IN_X + 248),
                 scale(TV_Y + 116),
                 8,
                 C_FIELD,
