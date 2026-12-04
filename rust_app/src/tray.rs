@@ -573,8 +573,8 @@ unsafe fn draw_action_icon(hdc: isize, id: usize, x: i32, y: i32, size: i32, col
 
 unsafe fn draw_menu_header(hdc: isize, rect: &RECT) {
     let icon_size = scale(24);
-    // Centre the logo on the same vertical axis as the status dots below it.
-    let icon_x = rect.left + scale(8);
+    // Slightly left of the old 16 px inset, but still clear of the menu edge.
+    let icon_x = rect.left + scale(12);
     let icon_y = rect.top + ((rect.bottom - rect.top) - icon_size) / 2;
     let icon = MENU_ICON.load(Ordering::Relaxed);
     if icon != 0 {
