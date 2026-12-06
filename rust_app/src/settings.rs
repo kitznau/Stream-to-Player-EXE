@@ -666,11 +666,11 @@ unsafe fn apply_window_chrome(hwnd: isize) {
             if large != 0 {
                 SendMessageW(hwnd, WM_SETICON, ICON_BIG, large);
                 WINDOW_ICON_BIG.store(large, Ordering::SeqCst);
-                WINDOW_ICONS.lock().unwrap().push(large);
+                WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).push(large);
             }
             if small != 0 {
                 SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
-                WINDOW_ICONS.lock().unwrap().push(small);
+                WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).push(small);
             }
         }
     }
@@ -832,7 +832,7 @@ unsafe fn make_font(point_size: i32, bold: bool) -> isize {
         face.as_ptr(),
     );
     if font != 0 {
-        FONTS.lock().unwrap().push(font);
+        FONTS.lock().unwrap_or_else(|e| e.into_inner()).push(font);
     }
     font
 }
@@ -1075,7 +1075,7 @@ pub fn run_settings_window(cfg: ConfigManager) {
     if WINDOW_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
-    *SETTINGS_CFG.lock().unwrap() = Some(cfg.clone());
+    *SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
 
     let snapshot = block_on(cfg.get());
     crate::dlna::seed_device_cache(&snapshot);
@@ -2009,7 +2009,7 @@ unsafe extern "system" fn settings_window_proc(
                 ID_ADD_FOLDER => {
                     // Open folder selection dialog
                     let cfg_copy = {
-                        let cfg = SETTINGS_CFG.lock().unwrap();
+                        let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
                         cfg.as_ref().map(|c| block_on(c.get())).unwrap_or_default()
                     };
                     
@@ -2034,7 +2034,7 @@ unsafe extern "system" fn settings_window_proc(
                             // Add to listbox
                             SendMessageW(list_box, LB_ADDSTRING, 0, to_wide_null(&folder_path).as_ptr() as isize);
                             // Add to config
-                            let cfg = SETTINGS_CFG.lock().unwrap();
+                            let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(cfg) = &*cfg {
                                 let mut updated_folders = cfg_copy.media_folders.clone();
                                 updated_folders.push(folder_path.clone());
@@ -2055,7 +2055,7 @@ unsafe extern "system" fn settings_window_proc(
                         // Remove from listbox
                         SendMessageW(list_box, LB_DELETESTRING, selected as usize, 0);
                         // Remove from config
-                        let cfg = SETTINGS_CFG.lock().unwrap();
+                        let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(cfg) = &*cfg {
                             let cfg_copy = block_on(cfg.get());
                             if selected < cfg_copy.media_folders.len() as isize {
@@ -2134,11 +2134,11 @@ unsafe extern "system" fn settings_window_proc(
             FONT_HEADING.store(0, Ordering::SeqCst);
             FONT_BODY.store(0, Ordering::SeqCst);
             FONT_SMALL.store(0, Ordering::SeqCst);
-            *SETTINGS_CFG.lock().unwrap() = None;
-            for icon in WINDOW_ICONS.lock().unwrap().drain(..) {
+            *SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            for icon in WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 DestroyIcon(icon);
             }
-            for font in FONTS.lock().unwrap().drain(..) {
+            for font in FONTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 DeleteObject(font);
             }
             for brush in [
@@ -2184,7 +2184,7 @@ unsafe fn mark_registered_footer(hwnd: isize) {
 unsafe fn register(hwnd: isize) {
     match crate::firefox::register_native_host() {
         Ok(path) => {
-            if let Some(cfg) = SETTINGS_CFG.lock().unwrap().clone() {
+            if let Some(cfg) = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 let _ = block_on(cfg.update(|c| c.firefox_registered = true));
             }
             set_text(
@@ -2217,7 +2217,7 @@ unsafe fn save_settings(hwnd: isize) {
         }
     };
 
-    let cfg = SETTINGS_CFG.lock().unwrap().clone();
+    let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(cfg) = cfg else {
         return;
     };
@@ -2241,7 +2241,7 @@ unsafe fn find_tv(hwnd: isize) {
     set_text(GetDlgItem(hwnd, ID_STATUS), "Searching for TV...");
     // Discovery takes a few seconds; keep the user from stacking searches.
     EnableWindow(GetDlgItem(hwnd, ID_FIND_TV), 0);
-    let cfg = SETTINGS_CFG.lock().unwrap().clone();
+    let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(cfg) = cfg else {
         // Nothing to search with — never leave the button stuck disabled.
         set_text(GetDlgItem(hwnd, ID_STATUS), "No configuration");
@@ -2290,7 +2290,7 @@ unsafe fn devices_found(hwnd: isize, result: Result<Vec<DiscoveredDevice>, Strin
             // The search is over while the modal picker is open, so say so
             // instead of leaving "Searching for TV..." on screen.
             set_text(status, &format!("Found {} TV devices", unique.len()));
-            let current = match SETTINGS_CFG.lock().unwrap().clone() {
+            let current = match SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 Some(cfg) => block_on(cfg.get()).dlna_control_url,
                 None => String::new(),
             };
@@ -2307,7 +2307,7 @@ unsafe fn devices_found(hwnd: isize, result: Result<Vec<DiscoveredDevice>, Strin
 
 /// Persists a discovered device and mirrors it into the dialog fields.
 unsafe fn apply_tv_device(hwnd: isize, device: &DiscoveredDevice, verb: &str) {
-    let Some(cfg) = SETTINGS_CFG.lock().unwrap().clone() else {
+    let Some(cfg) = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
     let name = device.friendly_name.clone();

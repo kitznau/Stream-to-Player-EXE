@@ -14,6 +14,7 @@ mod config;
 mod dlna;
 mod firefox;
 mod hls_proxy;
+mod logging;
 mod mediaserver;
 mod mkv_remux;
 mod native_host;
@@ -120,9 +121,14 @@ async fn start_background_http(_cfg: &config::AppConfig, proxy: &HlsProxy) {
 }
 
 /// Handles auto-casting a local video file to the TV.
-/// Starts the HLS proxy to serve the file locally and casts it via DLNA.
+///
+/// The proxy is supplied by the caller: the primary instance passes its own
+/// always-on listener, while a helper (Explorer context menu) passes a handle
+/// connected to that primary. A helper must never bind the port itself,
+/// because it exits as soon as the cast has been announced.
 async fn auto_cast_local_file(
     cfg_mgr: &ConfigManager,
+    proxy: &HlsProxy,
     file_path: &Path,
     device_override: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -133,61 +139,73 @@ async fn auto_cast_local_file(
 
     // Check if DLNA is configured
     if target.is_empty() {
+        logging::log_line("cast: no TV configured");
         eprintln!("[{}] No TV configured. Use 'Find TV' in Settings.", APP_NAME);
         return Ok(());
     }
-    
+
     // Get the LAN IP for the proxy URL
     let lan_ip = &cfg.computer_ip;
     if lan_ip.is_empty() || lan_ip == "127.0.0.1" || lan_ip.eq_ignore_ascii_case("localhost") {
+        logging::log_line("cast: no valid LAN IP configured");
         eprintln!("[{}] No valid LAN IP configured. Set Computer IP in Settings.", APP_NAME);
         return Ok(());
     }
-    
+
+    logging::log_line(&format!(
+        "cast: file={:?} target={} lan={}",
+        file_path, target, lan_ip
+    ));
+
     // Always tear down the previous stream first. Some renderers ignore a new
     // SetAVTransportURI while the old one is still playing, so the TV must see
     // an explicit Stop before the new media is announced.
     let _ = dlna::dlna_stop_target(&target).await;
     dlna::stop_keepalive_for_target(&target).await;
 
-    // Try to start the HLS proxy (will try ports 8085-8094 internally)
-    let proxy = HlsProxy::new(lan_ip.clone(), 8085);
-    if !proxy.is_running().await {
-        if let Err(e) = proxy.start().await {
-            eprintln!("[{}] Failed to start HLS proxy: {}", APP_NAME, e);
-            return Err(e.into());
-        }
-    }
-    
     // Create a file:// URL for the local file
     let file_url = format!("file://{}", file_path.to_string_lossy().replace('\\', "/"));
-    
+
     // Start a new proxy session for this file
     proxy.new_session(&file_url, None).await;
     hls_proxy::set_proxy_session(true);
-    
+
     // Get the proxy URL for the file
     let proxy_url = proxy.url_for(&file_url).await;
-    
+    logging::log_line(&format!("cast: proxy_url={}", proxy_url));
+
     // Cast to TV
     let title = file_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Video");
-    
+
+    // Publish the name immediately so the tray shows it while the TV buffers.
+    proxy.set_title(Some(title)).await;
+
     let result = dlna::dlna_cast(cfg_mgr, proxy_url, title, Some(&target)).await;
-    
+
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        logging::log_line(&format!("cast: started '{}'", title));
         println!("[{}] Started casting '{}' to TV", APP_NAME, title);
     } else {
-        eprintln!("[{}] Failed to cast: {}", APP_NAME, result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error"));
+        let error = result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error");
+        logging::log_line(&format!("cast: failed '{}': {}", title, error));
+        proxy.set_title(None).await;
+        eprintln!("[{}] Failed to cast: {}", APP_NAME, error);
     }
-    
+
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Capture panics/native faults before any window or runtime thread exists.
+    logging::install_crash_handlers();
+
     // Must run before the tray window exists so the process is DPI-aware.
     settings::init_dpi_awareness();
 
@@ -224,13 +242,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mutex_name = format!("Global\\{}", APP_NAME);
         let mutex_handle = acquire_single_instance_mutex(&mutex_name);
         let is_primary_instance = mutex_handle.is_some();
-        
+
+        logging::log_line(&format!(
+            "startup(video): primary={} device={:?} files={:?}",
+            is_primary_instance, device_override, video_files
+        ));
+
+        let proxy = HlsProxy::new(cfg_mgr.get().await.computer_ip.clone(), 8085);
+
         if is_primary_instance {
             let _ = register_native_host();
             set_sleep_block(true);
-            
+
             let cfg = cfg_mgr.get().await;
-            let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
             start_background_http(&cfg, &proxy).await;
             start_dlna_poller(cfg_mgr.clone());
             auto_discover_dlna(cfg_mgr.clone()).await;
@@ -238,17 +262,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             start_device_cache_refresh(cfg_mgr.clone());
             // Share the configured video folders with the LAN.
             mediaserver::start(cfg_mgr.clone());
+            // The tray reads the cross-process beacon. A context-menu helper
+            // can become the primary, so it must publish its state too.
+            status::start_heartbeat();
+        } else if let Err(e) = proxy.connect_primary().await {
+            logging::log_line(&format!(
+                "startup(video): cannot reach the primary proxy: {e}"
+            ));
+            eprintln!("[{}] {}", APP_NAME, e);
         }
-        
-        // Cast each video file
-        for file_path in video_files {
-            let path = Path::new(file_path);
-            if path.exists() {
-                if let Err(e) = auto_cast_local_file(&cfg_mgr, path, device_override).await {
-                    eprintln!("[{}] Error casting '{}': {}", APP_NAME, file_path, e);
+
+        // Cast each video file. Only do so when there is a live listener to
+        // serve it: either our own (primary) or the primary we just connected to.
+        if proxy.is_running().await {
+            for file_path in video_files {
+                let path = Path::new(file_path);
+                if path.exists() {
+                    if let Err(e) =
+                        auto_cast_local_file(&cfg_mgr, &proxy, path, device_override).await
+                    {
+                        logging::log_line(&format!(
+                            "cast: error for '{}': {e}",
+                            file_path
+                        ));
+                        eprintln!("[{}] Error casting '{}': {}", APP_NAME, file_path, e);
+                    }
+                } else {
+                    logging::log_line(&format!("cast: file not found: {}", file_path));
+                    eprintln!("[{}] File not found: {}", APP_NAME, file_path);
                 }
-            } else {
-                eprintln!("[{}] File not found: {}", APP_NAME, file_path);
             }
         }
 
@@ -290,6 +332,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let proxy = HlsProxy::new(cfg.computer_ip.clone(), 8085);
         let mkv_mgr = Arc::new(MkvJobManager::new());
 
+        logging::log_line(&format!(
+            "startup(native-host): primary={is_primary_instance} lan={}",
+            cfg.computer_ip
+        ));
+
         if is_primary_instance {
             // First instance: start background services and register
             let _ = register_native_host();
@@ -304,6 +351,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             start_device_cache_refresh(cfg_mgr.clone());
             mediaserver::start(cfg_mgr.clone());
 
+            // Only the primary owns the services and the proxy, so only it may
+            // publish the cross-process beacon.
+            status::start_heartbeat();
+
             // Tray icon lives next to the native messaging loop, exactly like
             // the Python build (native loop thread + tray on the main thread).
             tray::run_tray_thread(
@@ -312,8 +363,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cfg_mgr.clone(),
             );
         } else {
-            // A tray instance already owns the services and the proxy (port 8085).
-            // No need to start a separate echo server - the primary's proxy handles /echo.
+            // A tray instance already owns the services and the proxy (port
+            // 8085). Forward this host's session requests to it; without this
+            // the proxy stays in local mode and the browser's casts never reach
+            // the live listener.
+            if let Err(e) = proxy.connect_primary().await {
+                logging::log_line(&format!(
+                    "startup(native-host): cannot reach the primary proxy: {e}"
+                ));
+                eprintln!("[{}] {}", APP_NAME, e);
+            }
         }
 
         // Run stdin/stdout native messaging event loop
@@ -321,10 +380,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         // Launched directly by user in desktop environment
         if !is_primary_instance {
+            logging::log_line("startup(desktop): another instance is already running");
             eprintln!("[{}] An instance is already running.", APP_NAME);
             return Ok(());
         }
 
+        logging::log_line(&format!(
+            "startup(desktop): primary=true version={APP_VERSION}"
+        ));
         println!("[{}] Starting background service v{}...", APP_NAME, APP_VERSION);
         let _ = register_native_host();
         set_sleep_block(true);
@@ -337,6 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         auto_discover_dlna(cfg_mgr.clone()).await;
         start_device_cache_refresh(cfg_mgr.clone());
         mediaserver::start(cfg_mgr.clone());
+        status::start_heartbeat();
 
         tray::run_tray_thread(
             APP_NAME.to_string(),

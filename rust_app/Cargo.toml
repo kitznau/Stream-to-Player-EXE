@@ -48,7 +48,9 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Power",
     "Win32_System_Console",
     "Win32_System_ProcessStatus",
+    "Win32_System_Kernel",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls_Dialogs",
     "Win32_Storage_FileSystem",
@@ -65,5 +67,7 @@ winres = "0.1"
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwind (rather than abort) so a panic inside one connection/task cannot take
+# the whole always-on app down with it. The panic hook still records the panic.
+panic = "unwind"
 strip = true

@@ -49,13 +49,13 @@ impl PlayerRegistry {
 
     fn register(&self, child: Child) -> u32 {
         let pid = child.id();
-        self.procs.lock().unwrap().insert(pid, Arc::new(Mutex::new(Some(child))));
+        self.procs.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, Arc::new(Mutex::new(Some(child))));
         pid
     }
 
     fn stop(&self, pid: u32) -> bool {
-        if let Some(child_arc) = self.procs.lock().unwrap().remove(&pid) {
-            let mut guard = child_arc.lock().unwrap();
+        if let Some(child_arc) = self.procs.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid) {
+            let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut child) = *guard {
                 let _ = child.kill();
                 return true;
@@ -65,9 +65,9 @@ impl PlayerRegistry {
     }
 
     fn is_running(&self, pid: u32) -> bool {
-        let procs = self.procs.lock().unwrap();
+        let procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(child_arc) = procs.get(&pid) {
-            let mut guard = child_arc.lock().unwrap();
+            let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut child) = *guard {
                 match child.try_wait() {
                     Ok(None) => return true,
@@ -82,7 +82,7 @@ impl PlayerRegistry {
 
     /// Reaps finished children and reports whether any player is still alive.
     fn any_running(&self) -> bool {
-        let pids: Vec<u32> = self.procs.lock().unwrap().keys().copied().collect();
+        let pids: Vec<u32> = self.procs.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
         pids.into_iter().any(|pid| self.is_running(pid))
     }
 }
@@ -139,8 +139,9 @@ pub async fn run_native_host_loop(
 
     let players = PLAYERS.clone();
 
-    // Publish player/proxy state for the tray when it lives in another process.
-    crate::status::start_heartbeat();
+    // The heartbeat is started by the primary instance only (see `main`).
+    // A non-primary native host shares the primary's proxy and services, so it
+    // would otherwise overwrite the beacon with all-zero state every 2 seconds.
 
     // Stdin reading loop running in a dedicated blocking thread
     let (msg_tx, mut msg_rx) = mpsc::channel::<Value>(64);
@@ -441,14 +442,12 @@ async fn handle_action(
         }
 
         "stopHLSProxy" => {
-            // Python's HLSProxy.stop(): close the listener and drop the session.
-            proxy.stop().await;
+            // Drop the session but keep the always-on listener. Tearing the
+            // listener down made the next Explorer cast bind the free port in a
+            // short-lived helper process, so playback died when that helper
+            // exited (only an app restart recovered).
+            proxy.clear_session().await;
             crate::status::set_stream_title(None);
-            // A loopback-only host shares one listener between /echo and /proxy,
-            // so bring the listener back for the liveness endpoint.
-            if crate::hls_proxy::is_loopback_ip(&cfg_mgr.get().await.computer_ip) {
-                let _ = proxy.start().await;
-            }
             serde_json::json!({ "success": true })
         }
 

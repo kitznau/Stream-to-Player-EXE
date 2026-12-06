@@ -432,7 +432,7 @@ impl MkvJobManager {
     async fn prune(&self) {
         let mut jobs = self.jobs.write().await;
         jobs.retain(|_, job| {
-            let finished = *job.finished_at.lock().unwrap();
+            let finished = *job.finished_at.lock().unwrap_or_else(|e| e.into_inner());
             match finished {
                 Some(t) => t.elapsed() < MKV_JOB_TTL,
                 None => true,
@@ -441,13 +441,13 @@ impl MkvJobManager {
     }
 
     pub async fn snapshot(&self, job: &MkvJob) -> MkvJobSnapshot {
-        let finished = job.finished_at.lock().unwrap().is_some();
-        let rc = *job.returncode.lock().unwrap();
-        let mut phase = job.phase.lock().unwrap().clone();
-        let duration = *job.duration.lock().unwrap();
+        let finished = job.finished_at.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let rc = *job.returncode.lock().unwrap_or_else(|e| e.into_inner());
+        let mut phase = job.phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let duration = *job.duration.lock().unwrap_or_else(|e| e.into_inner());
         let live = job.live.load(Ordering::Relaxed);
         let elapsed = job.started_at.elapsed().as_secs_f64();
-        let out_path = job.output_path.lock().unwrap().clone();
+        let out_path = job.output_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let out_time;
         let mut size = 0u64;
@@ -458,7 +458,7 @@ impl MkvJobManager {
         if finished {
             let state = if rc == Some(0) { "finished" } else { "failed" };
             phase = "done".to_string();
-            let out_time = *job.out_time.lock().unwrap();
+            let out_time = *job.out_time.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref p) = out_path {
                 match std::fs::metadata(p) {
                     Ok(meta) => size = meta.len(),
@@ -492,7 +492,7 @@ impl MkvJobManager {
                 segments_total: job.segments_total.load(Ordering::Relaxed),
                 buffered_bytes: job.buffered_bytes.load(Ordering::Relaxed),
                 downloaded_bytes: job.download_bytes.load(Ordering::Relaxed),
-                error: job.error.lock().unwrap().clone(),
+                error: job.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             };
         }
 
@@ -538,7 +538,7 @@ impl MkvJobManager {
             segments_total: job.segments_total.load(Ordering::Relaxed),
             buffered_bytes: job.buffered_bytes.load(Ordering::Relaxed),
             downloaded_bytes: job.download_bytes.load(Ordering::Relaxed),
-            error: job.error.lock().unwrap().clone(),
+            error: job.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 }
@@ -632,36 +632,36 @@ pub fn start_mkv_job(
 
         // 1. Resolve the destination before spending any bandwidth.
         if ask_path {
-            *job.phase.lock().unwrap() = "selecting".to_string();
+            *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "selecting".to_string();
             let (chosen, cancelled) = ask_save_path(&job.default_output_path, "Save video as");
             if cancelled || job.cancel_flag.load(Ordering::SeqCst) {
                 finish_job(&job, -1, Some("cancelled".to_string()));
                 return;
             }
             let final_out = normalize_output_path(chosen.as_deref().unwrap_or(&job.default_output_path));
-            *job.output_path.lock().unwrap() = Some(final_out);
+            *job.output_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_out);
         } else {
             let chosen = save_path.unwrap_or_else(|| job.default_output_path.clone());
-            *job.output_path.lock().unwrap() = Some(normalize_output_path(&chosen));
+            *job.output_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(normalize_output_path(&chosen));
         }
         if job.cancel_flag.load(Ordering::SeqCst) {
             finish_job(&job, -1, Some("cancelled".to_string()));
             return;
         }
 
-        let out_final = job.output_path.lock().unwrap().clone().unwrap();
+        let out_final = job.output_path.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap();
         let part_file = format!("{}.part", out_final);
-        *job.part_path.lock().unwrap() = Some(part_file.clone());
+        *job.part_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(part_file.clone());
 
         // 2. HLS playlists go through the parallel RAM buffer. Direct media
         //    files (MP4/WebM/…) are remuxed by ffmpeg from the URL itself.
         let mut input_url = source_url.clone();
         if looks_like_hls(&source_url) {
-            *job.phase.lock().unwrap() = "streaming".to_string();
+            *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "streaming".to_string();
             match setup_streaming(&source_url, &job) {
                 Ok(Some((url, server, store))) => {
-                    *job.store.lock().unwrap() = Some(store);
-                    *job.server.lock().unwrap() = Some(server);
+                    *job.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+                    *job.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
                     input_url = url;
                 }
                 Ok(None) => {
@@ -679,7 +679,7 @@ pub fn start_mkv_job(
         }
 
         if input_url == source_url {
-            *job.phase.lock().unwrap() = "remuxing".to_string();
+            *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "remuxing".to_string();
             if looks_like_hls(&source_url) {
                 let job_probe = job.clone();
                 let url_probe = source_url.clone();
@@ -691,7 +691,7 @@ pub fn start_mkv_job(
                 std::thread::spawn(move || probe_media_duration(&job_probe, &url_probe, &ff_probe));
             }
         } else {
-            *job.phase.lock().unwrap() = "remuxing".to_string();
+            *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "remuxing".to_string();
         }
 
         // 3. Spawn ffmpeg reading either the loopback playlist or the source URL.
@@ -739,12 +739,12 @@ pub fn start_mkv_job(
         let rc = match cmd.spawn() {
             Ok(child) => {
                 job.pid.store(child.id() as usize, Ordering::SeqCst);
-                *job.child_proc.lock().unwrap() = Some(child);
+                *job.child_proc.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
 
                 // Poll try_wait so `cancel()` can still lock the mutex and kill
                 // the process while ffmpeg is running.
                 loop {
-                    let mut guard = job.child_proc.lock().unwrap();
+                    let mut guard = job.child_proc.lock().unwrap_or_else(|e| e.into_inner());
                     let status = match guard.as_mut() {
                         Some(child) => child.try_wait(),
                         None => break -1,
@@ -767,7 +767,7 @@ pub fn start_mkv_job(
                 }
             }
             Err(e) => {
-                *job.error.lock().unwrap() = Some(format!("Failed to spawn ffmpeg: {}", e));
+                *job.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Failed to spawn ffmpeg: {}", e));
                 finish_job(&job, -1, None);
                 return;
             }
@@ -776,19 +776,19 @@ pub fn start_mkv_job(
         // ffmpeg exited: release the buffer and record the final out_time.
         job.stop_stream();
         let prog = parse_ffmpeg_progress(&job.progress_path);
-        *job.out_time.lock().unwrap() = ffmpeg_out_time(&prog);
+        *job.out_time.lock().unwrap_or_else(|e| e.into_inner()) = ffmpeg_out_time(&prog);
 
         let mut final_rc = rc;
         if final_rc == 0 {
             if let Err(e) = std::fs::rename(&part_file, &out_final) {
                 final_rc = -1;
-                *job.error.lock().unwrap() = Some(format!("cannot save file: {}", e));
+                *job.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("cannot save file: {}", e));
             }
         }
         if final_rc != 0 {
             let _ = std::fs::remove_file(&part_file);
-            let stream_error = job.stream_error.lock().unwrap().clone();
-            let mut err_guard = job.error.lock().unwrap();
+            let stream_error = job.stream_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut err_guard = job.error.lock().unwrap_or_else(|e| e.into_inner());
             if err_guard.is_none() {
                 if job.cancel_flag.load(Ordering::SeqCst) {
                     *err_guard = Some("cancelled".to_string());
@@ -805,30 +805,30 @@ pub fn start_mkv_job(
         }
 
         let _ = std::fs::remove_file(&job.progress_path);
-        *job.returncode.lock().unwrap() = Some(final_rc);
-        *job.phase.lock().unwrap() = "done".to_string();
-        *job.finished_at.lock().unwrap() = Some(Instant::now());
+        *job.returncode.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_rc);
+        *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "done".to_string();
+        *job.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     });
 }
 
 /// Finalizes a job that never reached (or never completed) ffmpeg.
 fn finish_job(job: &Arc<MkvJob>, rc: i32, error: Option<String>) {
     job.stop_stream();
-    *job.returncode.lock().unwrap() = Some(rc);
+    *job.returncode.lock().unwrap_or_else(|e| e.into_inner()) = Some(rc);
     if rc != 0 {
-        if let Some(part) = job.part_path.lock().unwrap().clone() {
+        if let Some(part) = job.part_path.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             let _ = std::fs::remove_file(part);
         }
-        let mut err = job.error.lock().unwrap();
+        let mut err = job.error.lock().unwrap_or_else(|e| e.into_inner());
         if err.is_none() {
             *err = error.or_else(|| Some("cancelled".to_string()));
         }
     } else {
-        *job.error.lock().unwrap() = None;
+        *job.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let _ = std::fs::remove_file(&job.progress_path);
-    *job.phase.lock().unwrap() = "done".to_string();
-    *job.finished_at.lock().unwrap() = Some(Instant::now());
+    *job.phase.lock().unwrap_or_else(|e| e.into_inner()) = "done".to_string();
+    *job.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -998,7 +998,7 @@ fn setup_streaming(
     let (media_url, text) = resolve_hls_media(playlist_url, &job.headers, 0)?;
     let info = parse_media_playlist(&text, &media_url);
 
-    *job.duration.lock().unwrap() = if info.duration > 0.0 { Some(info.duration) } else { None };
+    *job.duration.lock().unwrap_or_else(|e| e.into_inner()) = if info.duration > 0.0 { Some(info.duration) } else { None };
     job.live.store(info.live, Ordering::Relaxed);
 
     if info.live
@@ -1127,7 +1127,7 @@ impl SegmentBuffer {
     }
 
     fn close(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.error.is_none() {
             st.error = Some("stopped".to_string());
         }
@@ -1137,21 +1137,21 @@ impl SegmentBuffer {
 
     fn abort(&self, message: String) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.error.is_none() {
                 st.error = Some(message.clone());
             }
             st.closed = true;
             self.cond.notify_all();
         }
-        let mut stream_err = self.job.stream_error.lock().unwrap();
+        let mut stream_err = self.job.stream_error.lock().unwrap_or_else(|e| e.into_inner());
         if stream_err.is_none() {
             *stream_err = Some(message);
         }
     }
 
     fn claim(&self) -> Option<usize> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if st.closed || self.job.cancel_flag.load(Ordering::SeqCst) {
                 return None;
@@ -1168,7 +1168,7 @@ impl SegmentBuffer {
             let (guard, _) = self
                 .cond
                 .wait_timeout(st, Duration::from_millis(200))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             st = guard;
         }
     }
@@ -1183,7 +1183,7 @@ impl SegmentBuffer {
                 Ok(data) => {
                     let len = data.len();
                     let stored = {
-                        let mut st = self.state.lock().unwrap();
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if !st.closed {
                             st.avg = if st.avg <= 0.0 {
                                 len as f64
@@ -1221,7 +1221,7 @@ impl SegmentBuffer {
     /// Bytes for segment `idx`, waiting for the download if necessary.
     fn get(&self, idx: usize, timeout: Duration) -> Result<Vec<u8>, String> {
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(data) = st.data.get(&idx) {
                 return Ok(data.clone());
             }
@@ -1232,7 +1232,7 @@ impl SegmentBuffer {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(data) = st.data.get(&idx) {
                 return Ok(data.clone());
@@ -1245,14 +1245,17 @@ impl SegmentBuffer {
                 return Err("timed out waiting for segment".to_string());
             }
             let wait = (deadline - now).min(Duration::from_millis(500));
-            let (guard, _) = self.cond.wait_timeout(st, wait).unwrap();
+            let (guard, _) = self
+                .cond
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
             st = guard;
         }
     }
 
     /// ffmpeg finished reading segment `idx`: free RAM it no longer needs.
     fn mark_served(&self, idx: usize) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if idx + 1 > st.served {
             st.served = idx + 1;
         }
@@ -1505,7 +1508,7 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], head_onl
 fn probe_hls_duration(job: &Arc<MkvJob>, url: &str) {
     if let Ok((media_url, text)) = resolve_hls_media(url, &job.headers, 0) {
         let info = parse_media_playlist(&text, &media_url);
-        *job.duration.lock().unwrap() = if info.duration > 0.0 { Some(info.duration) } else { None };
+        *job.duration.lock().unwrap_or_else(|e| e.into_inner()) = if info.duration > 0.0 { Some(info.duration) } else { None };
         job.live.store(info.live, Ordering::Relaxed);
     }
 }
@@ -1552,7 +1555,7 @@ fn probe_media_duration(job: &Arc<MkvJob>, url: &str, ffmpeg_path: &Path) {
         if let Some(line) = text.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
             if let Ok(dur) = line.parse::<f64>() {
                 if dur > 0.0 {
-                    *job.duration.lock().unwrap() = Some(dur);
+                    *job.duration.lock().unwrap_or_else(|e| e.into_inner()) = Some(dur);
                 }
             }
         }

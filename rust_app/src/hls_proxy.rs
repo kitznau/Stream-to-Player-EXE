@@ -216,6 +216,7 @@ fn text_response(status: StatusCode, text: &'static str) -> Response<BoxBody<Byt
 }
 
 /// True when the configured address cannot host a LAN proxy (single listener case).
+#[allow(dead_code)]
 pub fn is_loopback_ip(ip: &str) -> bool {
     let ip = ip.trim();
     ip.is_empty() || ip == "127.0.0.1" || ip.eq_ignore_ascii_case("localhost")
@@ -237,6 +238,46 @@ impl HlsProxy {
         self.stop_tx.lock().await.is_some()
     }
 
+    /// Connects to the primary instance's listener without ever binding.
+    ///
+    /// A helper process (Explorer context menu, second native host) must not
+    /// bind port 8085: if it did, it would serve the cast and then exit,
+    /// killing playback. Instead it waits for the primary's `/echo` endpoint
+    /// and forwards the session over HTTP.
+    pub async fn connect_primary(
+        &self,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let port = { self.state.read().await.port };
+        let echo_url = format!("http://127.0.0.1:{port}/echo");
+        let client = reqwest::Client::new();
+
+        // The primary may still be binding during startup (logon race).
+        for _ in 0..20 {
+            if let Ok(resp) = client
+                .get(&echo_url)
+                .timeout(Duration::from_millis(500))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    self.remote.store(true, std::sync::atomic::Ordering::Relaxed);
+                    PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ACTIVE_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+                    crate::logging::log_line(&format!(
+                        "proxy: using primary listener on 127.0.0.1:{port}"
+                    ));
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        crate::logging::log_line(&format!(
+            "proxy: primary listener on 127.0.0.1:{port} is not reachable"
+        ));
+        Err(format!("primary proxy not reachable on port {port}").into())
+    }
+
     pub async fn url_for(&self, raw_url: &str) -> String {
         if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
             let encoded: String = form_urlencoded::byte_serialize(raw_url.as_bytes()).collect();
@@ -254,7 +295,6 @@ impl HlsProxy {
     pub async fn new_session(&self, url: &str, headers: Option<HashMap<String, String>>) {
         if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
             // Send session setup to primary instance via HTTP
-            let computer_ip = self.state.read().await.computer_ip.clone();
             let client = reqwest::Client::new();
             let mut body = serde_json::json!({ "url": url });
             if let Some(h) = &headers {
@@ -262,7 +302,7 @@ impl HlsProxy {
             }
             body["keepAlive"] = serde_json::json!(self.state.read().await.keep_alive);
             let _ = client
-                .post(&format!("http://{}:8085/start_session", computer_ip))
+                .post("http://127.0.0.1:8085/start_session")
                 .json(&body)
                 .timeout(Duration::from_secs(10))
                 .send()
@@ -292,12 +332,15 @@ impl HlsProxy {
         let generation = st.keep_alive_gen;
         let keep_alive = st.keep_alive;
 
-        // Fetch master playlist once to extract optimal variant stream
+        // Fetch master playlist once to extract optimal variant stream.
+        // Local files are served directly and have no variants to probe.
         drop(st);
-        if let Ok((best_variant, master_text)) = Self::select_best_variant(url, &hdrs).await {
-            let mut st2 = self.state.write().await;
-            st2.selected_variant = best_variant;
-            st2.master_text = Some(master_text);
+        if !url.starts_with("file://") {
+            if let Ok((best_variant, master_text)) = Self::select_best_variant(url, &hdrs).await {
+                let mut st2 = self.state.write().await;
+                st2.selected_variant = best_variant;
+                st2.master_text = Some(master_text);
+            }
         }
 
         if keep_alive {
@@ -308,6 +351,23 @@ impl HlsProxy {
     /// Enables or disables the 15-second playlist ping for the next session.
     pub async fn set_keep_alive(&self, enabled: bool) {
         self.state.write().await.keep_alive = enabled;
+    }
+
+    /// Publishes (or clears) the current cast title.
+    ///
+    /// A helper process owns no tray, so in remote mode it also forwards the
+    /// title to the primary instance.
+    pub async fn set_title(&self, title: Option<&str>) {
+        crate::status::set_stream_title(title.map(str::to_string));
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            let body = serde_json::json!({ "title": title });
+            let _ = reqwest::Client::new()
+                .post("http://127.0.0.1:8085/stream_title")
+                .json(&body)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+        }
     }
 
     /// Background ping that keeps an upstream playback session from expiring.
@@ -546,6 +606,7 @@ impl HlsProxy {
                 *lock = Some(tx);
                 PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                 ACTIVE_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+                crate::logging::log_line(&format!("proxy: listening on 0.0.0.0:{port}"));
 
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -594,8 +655,14 @@ impl HlsProxy {
                     }
                     PROXY_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                     ACTIVE_PORT.store(8085, std::sync::atomic::Ordering::Relaxed);
+                    crate::logging::log_line(
+                        "proxy: port busy, forwarding to the primary instance",
+                    );
                     Ok(())
                 } else {
+                    crate::logging::log_line(&format!(
+                        "proxy: bind failed on {port} and /echo is not answering"
+                    ));
                     Err(format!("Failed to bind to port {} and no primary instance found", port).into())
                 }
             }
@@ -606,13 +673,13 @@ impl HlsProxy {
     ///
     /// The short wait lets the accept task drop the socket so a following
     /// `start()` (e.g. the loopback-only `/echo` fallback) can re-bind it.
+    #[allow(dead_code)]
     pub async fn stop(&self) {
         if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
             // Send stop to primary instance
-            let computer_ip = self.state.read().await.computer_ip.clone();
             let client = reqwest::Client::new();
             let _ = client
-                .post(&format!("http://{}:8085/stop_session", computer_ip))
+                .post("http://127.0.0.1:8085/stop_session")
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await;
@@ -648,6 +715,40 @@ impl HlsProxy {
         set_proxy_session(false);
     }
 
+    /// Drops the current stream but keeps the listener (and `/echo`) alive.
+    ///
+    /// `stopHLSProxy` used to tear the listener down. That made the next
+    /// context-menu cast bind the free port in a helper process, cast through
+    /// it, and then exit — so playback stopped and only an app restart helped.
+    /// The listener is cheap and always-on by design, so only the session is
+    /// cleared here.
+    pub async fn clear_session(&self) {
+        if self.remote.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = reqwest::Client::new()
+                .post("http://127.0.0.1:8085/stop_session")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
+            let mut st = self.state.write().await;
+            st.session_url = None;
+            st.session_headers.clear();
+            st.selected_variant = None;
+            st.master_text = None;
+            drop(st);
+            set_proxy_session(false);
+            return;
+        }
+
+        {
+            let mut st = self.state.write().await;
+            st.session_url = None;
+            st.session_headers.clear();
+            st.selected_variant = None;
+            st.master_text = None;
+        }
+        set_proxy_session(false);
+    }
+
 async fn handle_request(
         &self,
         req: Request<hyper::body::Incoming>,
@@ -659,6 +760,25 @@ async fn handle_request(
         // 1. Background echo check endpoint: /echo
         if path == "/echo" {
             return Ok(echo_response());
+        }
+
+        // 1a. Read-only in-process state (diagnostics; no control side effects).
+        if path == "/state" {
+            let body = serde_json::json!({
+                "proxy": proxy_session_active(),
+                "server": proxy_active(),
+                "port": proxy_port(),
+                "streamTitle": crate::status::stream_title(),
+                "dlna": is_dlna_available(),
+            })
+            .to_string();
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, body.len().to_string())
+                .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
+                .unwrap();
+            return Ok(resp);
         }
 
         // 1b. Remote session start endpoint
@@ -757,7 +877,29 @@ async fn handle_request(
                 st.master_text = None;
             }
             crate::hls_proxy::set_proxy_session(false);
-            
+            crate::status::set_stream_title(None);
+
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from("{\"success\":true}")).map_err(|e| match e {}).boxed())
+                .unwrap();
+            return Ok(resp);
+        }
+
+        // 1d. Remote stream-title update (a helper process announces a cast
+        // through the primary, so the primary's tray must learn the name).
+        if path == "/stream_title" && method == Method::POST {
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let title = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                .ok()
+                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_string));
+            crate::status::set_stream_title(title);
             let resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/json")
@@ -953,6 +1095,10 @@ async fn handle_request(
         let path = PathBuf::from(&path_str);
         
         if !path.exists() {
+            crate::logging::log_line(&format!(
+                "proxy: local file missing: {}",
+                path.display()
+            ));
             let resp = Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .body(Full::new(Bytes::from("File not found")).map_err(|e| match e {}).boxed())?;
@@ -1002,19 +1148,29 @@ async fn handle_request(
         } else {
             // Handle Range requests for video seeking
             let range_header_str = range_header;
-            
+
+            // An empty file has no byte ranges; answer cleanly instead of
+            // underflowing `file_size - 1`.
+            if file_size == 0 {
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_LENGTH, "0")
+                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())?);
+            }
+
             let (start, end) = if let Some(range) = range_header_str {
                 // Parse Range header: "bytes=start-end"
                 if let Some(range_str) = range.strip_prefix("bytes=") {
                     let parts: Vec<&str> = range_str.split('-').collect();
                     if parts.len() == 2 {
-                        let start = parts[0].parse::<u64>().unwrap_or(0);
+                        let start = parts[0].parse::<u64>().unwrap_or(0).min(file_size - 1);
                         let end = if parts[1].is_empty() {
                             file_size - 1
                         } else {
                             parts[1].parse::<u64>().unwrap_or(file_size - 1).min(file_size - 1)
                         };
-                        (start, end)
+                        (start, end.max(start))
                     } else {
                         (0, file_size - 1)
                     }

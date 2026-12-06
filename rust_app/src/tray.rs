@@ -759,7 +759,7 @@ unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: boo
 
 unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
     let index = dis.item_data.saturating_sub(1);
-    let rows = MENU_ROWS.lock().unwrap();
+    let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(row) = rows.get(index) else {
         return;
     };
@@ -1028,7 +1028,7 @@ unsafe fn build_tray_menu() -> (isize, isize) {
         return (0, 0);
     }
 
-    *MENU_ROWS.lock().unwrap() = build_menu_rows();
+    *MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()) = build_menu_rows();
     ensure_menu_fonts();
 
     let background = CreateSolidBrush(C_WHITE);
@@ -1043,7 +1043,7 @@ unsafe fn build_tray_menu() -> (isize, isize) {
     };
     SetMenuInfo(h_menu, &info);
 
-    let rows = MENU_ROWS.lock().unwrap();
+    let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
     for (index, row) in rows.iter().enumerate() {
         let mut flags = MF_OWNERDRAW;
         if row.kind != RowKind::Action {
@@ -1080,7 +1080,7 @@ unsafe fn show_tray_menu(hwnd: isize) {
     if background != 0 {
         DeleteObject(background);
     }
-    MENU_ROWS.lock().unwrap().clear();
+    MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     destroy_menu_fonts();
 }
 
@@ -1136,7 +1136,7 @@ unsafe extern "system" fn tray_window_proc(
             let measure = &mut *(l_param as *mut MEASUREITEMSTRUCT);
             if measure.ctl_type == ODT_MENU {
                 let index = measure.item_data.saturating_sub(1);
-                let rows = MENU_ROWS.lock().unwrap();
+                let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(row) = rows.get(index) {
                     measure.item_width = scale(MENU_W) as u32;
                     measure.item_height = scale(row.height()) as u32;

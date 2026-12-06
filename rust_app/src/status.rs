@@ -48,26 +48,26 @@ fn now_ms() -> u64 {
 
 /// Remembers (or clears) the title of the locally playing file.
 pub fn set_playback_title(title: Option<String>) {
-    *PLAYBACK_TITLE.lock().unwrap() = title.filter(|t| !t.trim().is_empty());
+    *PLAYBACK_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = title.filter(|t| !t.trim().is_empty());
 }
 
 /// Remembers (or clears) the title of the file cast to the TV.
 pub fn set_stream_title(title: Option<String>) {
-    *STREAM_TITLE.lock().unwrap() = title.filter(|t| !t.trim().is_empty());
+    *STREAM_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = title.filter(|t| !t.trim().is_empty());
 }
 
 /// Local copy of the playback title (the beacon may lag by up to two seconds).
 pub fn playback_title() -> String {
     PLAYBACK_TITLE
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_default()
 }
 
 /// Local copy of the cast title.
 pub fn stream_title() -> String {
-    STREAM_TITLE.lock().unwrap().clone().unwrap_or_default()
+    STREAM_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
 /// Starts the heartbeat thread (idempotent).
