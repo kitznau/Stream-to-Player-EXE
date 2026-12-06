@@ -170,14 +170,17 @@ pub fn ssdp_search(search_target: &str, local_ip: &str, timeout: Duration) -> Ve
 fn search_socket(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
 
+    // Without a physical interface the datagram would leave through the
+    // default route, which belongs to the VPN while it is connected. A TV on
+    // the LAN would never see it, so report failure instead of probing.
+    let lan = lan?;
+
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     socket.set_reuse_address(true).ok()?;
     socket
         .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
         .ok()?;
-    if let Some(ip) = lan {
-        let _ = socket.set_multicast_if_v4(&ip);
-    }
+    socket.set_multicast_if_v4(&lan).ok()?;
     let _ = socket.set_multicast_ttl_v4(4);
     let _ = socket.set_multicast_loop_v4(false);
     Some(socket.into())
