@@ -159,6 +159,49 @@ pub fn start(cfg_mgr: ConfigManager) {
             index: Arc::new(RwLock::new(None)),
         };
 
+        // SSDP runs outside the async runtime, so mirror the advertised URL in
+        // a std lock. A small watcher keeps both copies in sync when the VPN is
+        // toggled, Wi-Fi reconnects or the DHCP lease changes while we run.
+        let ssdp_location = Arc::new(std::sync::RwLock::new(format!("{base_url}/desc.xml")));
+        {
+            let watch_url = state.base_url.clone();
+            let watch_location = ssdp_location.clone();
+            let watch_cfg = state.cfg_mgr.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+
+                    let configured = watch_cfg.get().await.computer_ip;
+                    let next = if crate::config::is_local_ip(&configured)
+                        && !crate::config::is_virtual_ip(&configured)
+                    {
+                        configured.clone()
+                    } else {
+                        match crate::config::preferred_lan_ipv4() {
+                            Some(ip) => ip.to_string(),
+                            None => lan_ip(&configured),
+                        }
+                    };
+                    if next.is_empty() || next == "127.0.0.1" {
+                        continue;
+                    }
+
+                    let desired = format!("http://{next}:{port}");
+                    if watch_url.read().await.as_str() == desired {
+                        continue;
+                    }
+                    *watch_url.write().await = desired.clone();
+                    if let Ok(mut location) = watch_location.write() {
+                        *location = format!("{desired}/desc.xml");
+                    }
+                    if next != configured {
+                        let _ = watch_cfg.update(|c| c.computer_ip = next.clone()).await;
+                    }
+                    eprintln!("[MediaServer] LAN address changed, now sharing at {desired}");
+                }
+            });
+        }
+
         {
             let state = state.clone();
             tokio::spawn(async move {
@@ -186,7 +229,7 @@ pub fn start(cfg_mgr: ConfigManager) {
 
         // SSDP runs on its own OS threads: a blocking UDP read loop has no
         // business occupying an async worker.
-        let (ssdp_uuid, ssdp_location) = (uuid.clone(), format!("{base_url}/desc.xml"));
+        let ssdp_uuid = uuid.clone();
         let ssdp_lan = ip
             .parse::<Ipv4Addr>()
             .ok()
@@ -261,15 +304,15 @@ fn new_guid() -> String {
 }
 
 fn lan_ip(configured: &str) -> String {
-    if let Ok(ip) = configured.parse::<Ipv4Addr>() {
-        if !ip.is_loopback()
-            && !ip.is_unspecified()
-            && !crate::config::is_virtual_ip(configured)
-        {
-            return configured.to_string();
-        }
+    // Advertise an address only if it is really assigned to a physical
+    // adapter. A value left behind by a VPN that has since disconnected is
+    // not on any adapter, so trusting it would send the TV to a dead host.
+    if crate::config::is_local_ip(configured) && !crate::config::is_virtual_ip(configured) {
+        return configured.to_string();
     }
-    detect_lan_ip()
+    crate::config::preferred_lan_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(detect_lan_ip)
 }
 
 // ── HTTP routing ────────────────────────────────────────────────────────────
@@ -1139,24 +1182,42 @@ fn parse_range(header: Option<&str>, size: u64) -> (u64, u64, bool, bool) {
 
 // ── SSDP ────────────────────────────────────────────────────────────────────
 
-fn ssdp_main(uuid: String, location: String, lan: Option<Ipv4Addr>) {
-    // Announcer: its own socket, only ever sending.
+fn ssdp_main(
+    uuid: String,
+    location: Arc<std::sync::RwLock<String>>,
+    initial_lan: Option<Ipv4Addr>,
+) {
+    // Announcer: its own socket, only ever sending. Both the interface and the
+    // advertised URL are re-read every cycle: the VPN may connect after we
+    // start, and the DHCP lease or Wi-Fi link can change while we run.
     {
         let uuid = uuid.clone();
         let location = location.clone();
         std::thread::spawn(move || {
-            let socket = match multicast_sender(lan) {
-                Some(s) => s,
-                None => {
-                    eprintln!("[MediaServer] notifier socket failed");
-                    return;
-                }
-            };
+            let mut socket: Option<UdpSocket> = None;
+            let mut bound = Ipv4Addr::UNSPECIFIED;
             loop {
-                for (nt, usn) in notify_targets(&uuid) {
-                    let msg = notify_alive(&nt, &usn, &location);
-                    if let Err(e) = socket.send_to(msg.as_bytes(), SSDP_MULTICAST) {
-                        eprintln!("[MediaServer] SSDP notify failed: {e}");
+                let lan = effective_lan(initial_lan);
+                let wanted = lan.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                if socket.is_none() || wanted != bound {
+                    match multicast_sender(lan) {
+                        Some(s) => {
+                            socket = Some(s);
+                            bound = wanted;
+                        }
+                        None => {
+                            eprintln!("[MediaServer] notifier socket failed");
+                            socket = None;
+                        }
+                    }
+                }
+                if let Some(sock) = socket.as_ref() {
+                    let loc = current_location(&location);
+                    for (nt, usn) in notify_targets(&uuid) {
+                        let msg = notify_alive(&nt, &usn, &loc);
+                        if let Err(e) = sock.send_to(msg.as_bytes(), SSDP_MULTICAST) {
+                            eprintln!("[MediaServer] SSDP notify failed: {e}");
+                        }
                     }
                 }
                 std::thread::sleep(NOTIFY_INTERVAL);
@@ -1164,40 +1225,85 @@ fn ssdp_main(uuid: String, location: String, lan: Option<Ipv4Addr>) {
         });
     }
 
-    let socket = match bind_ssdp_listener(lan) {
-        Some(s) => s,
-        None => {
-            eprintln!(
-                "[MediaServer] UDP 1900 unavailable — control points will not discover this \
-                 server automatically (the saved TV still works)"
-            );
-            return;
-        }
-    };
+    let mut bound_lan = effective_lan(initial_lan);
+    let mut socket = bind_ssdp_listener(bound_lan);
+    if socket.is_none() {
+        eprintln!(
+            "[MediaServer] UDP 1900 unavailable — control points will not discover this \
+             server automatically (the saved TV still works)"
+        );
+    }
 
     let mut buffer = [0u8; 4096];
+    let mut last_check = Instant::now();
     loop {
-        match socket.recv_from(&mut buffer) {
+        if socket.is_none() {
+            std::thread::sleep(Duration::from_secs(5));
+            bound_lan = effective_lan(initial_lan);
+            socket = bind_ssdp_listener(bound_lan);
+            last_check = Instant::now();
+            continue;
+        }
+
+        let received = match socket.as_ref() {
+            Some(sock) => sock.recv_from(&mut buffer),
+            None => continue,
+        };
+        match received {
             Ok((len, from)) => {
                 let text = String::from_utf8_lossy(&buffer[..len]);
                 let Some(st) = msearch_st(&text) else {
                     continue;
                 };
+                let loc = current_location(&location);
                 for (reply_st, usn) in reply_targets(&st, &uuid) {
-                    let msg = ssdp_response(&reply_st, &usn, &location);
-                    if let Err(e) = socket.send_to(msg.as_bytes(), from) {
+                    let msg = ssdp_response(&reply_st, &usn, &loc);
+                    if let Err(e) = socket.as_ref().unwrap().send_to(msg.as_bytes(), from) {
                         eprintln!("[MediaServer] SSDP reply failed: {e}");
                     }
                 }
             }
             Err(e) => match e.kind() {
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {}
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    // Re-join the group when the physical LAN moves (Wi-Fi
+                    // reconnect, new DHCP lease) so we stay visible on it.
+                    if last_check.elapsed() >= Duration::from_secs(10) {
+                        last_check = Instant::now();
+                        let lan = effective_lan(initial_lan);
+                        if lan != bound_lan {
+                            bound_lan = lan;
+                            socket = bind_ssdp_listener(lan);
+                            if socket.is_none() {
+                                eprintln!("[MediaServer] SSDP listener rebind failed; retrying");
+                            }
+                        }
+                    }
+                }
                 _ => {
                     eprintln!("[MediaServer] SSDP receive failed: {e}");
                     std::thread::sleep(Duration::from_secs(1));
                 }
             },
         }
+    }
+}
+
+/// The interface SSDP should use right now: the physical LAN, or the address
+/// we started with when no adapter can be scored (never a known VPN).
+fn effective_lan(initial: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    if let Some(ip) = crate::config::preferred_lan_ipv4() {
+        return Some(ip);
+    }
+    initial.filter(|ip| {
+        !ip.is_loopback() && !ip.is_unspecified() && !crate::config::is_virtual_ip(&ip.to_string())
+    })
+}
+
+/// Reads the advertised description URL, tolerating a poisoned lock.
+fn current_location(location: &std::sync::RwLock<String>) -> String {
+    match location.read() {
+        Ok(value) => value.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 

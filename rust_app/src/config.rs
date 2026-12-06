@@ -297,6 +297,17 @@ pub fn is_virtual_ip(ip: &str) -> bool {
     !matches.is_empty() && matches.iter().all(LanInterface::is_virtual)
 }
 
+/// True when `ip` is assigned to any local adapter.
+pub fn is_local_ip(ip: &str) -> bool {
+    let Ok(parsed) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    !parsed.is_unspecified()
+        && enumerate_adapters()
+            .iter()
+            .any(|interface| interface.ip == parsed)
+}
+
 fn is_usable_candidate(interface: &LanInterface) -> bool {
     !interface.ip.is_loopback()
         && !interface.ip.is_unspecified()
@@ -308,10 +319,16 @@ fn is_unusable_stored_ip(ip: &str) -> bool {
     let Ok(parsed) = ip.trim().parse::<std::net::Ipv4Addr>() else {
         return true;
     };
-    parsed.is_loopback()
-        || parsed.is_unspecified()
-        || parsed.is_link_local()
-        || is_virtual_ip(ip)
+    if parsed.is_loopback() || parsed.is_unspecified() || parsed.is_link_local() {
+        return true;
+    }
+    if is_virtual_ip(ip) {
+        return true;
+    }
+    // Not assigned to any adapter right now. That is what a VPN address looks
+    // like after the tunnel dropped, so replace it when a physical LAN exists.
+    // With no LAN up yet (boot before Wi-Fi connects) keep it untouched.
+    !is_local_ip(ip) && preferred_lan_ipv4().is_some()
 }
 
 /// Last-resort detection for machines where the adapter table is unavailable.
@@ -387,7 +404,7 @@ impl ConfigManager {
     pub fn load() -> Self {
         let path = get_config_path();
         let config = if path.exists() {
-            Self::read_from_file(&path).unwrap_or_default()
+            Self::read_from_file(&path, true).unwrap_or_default()
         } else {
             let mut cfg = AppConfig::default();
             cfg.computer_ip = detect_lan_ip();
@@ -400,7 +417,10 @@ impl ConfigManager {
         }
     }
 
-    fn read_from_file(path: &Path) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    fn read_from_file(
+        path: &Path,
+        persist_correction: bool,
+    ) -> Result<AppConfig, Box<dyn std::error::Error>> {
         let mut file = File::open(path)?;
         let mut content = String::new();
         file.read_to_string(&mut content)?;
@@ -411,6 +431,13 @@ impl ConfigManager {
             let detected = detect_lan_ip();
             if detected != "127.0.0.1" {
                 cfg.computer_ip = detected;
+                // Keep the file truthful too; a stale tunnel address would
+                // otherwise come back the next time another process loads it.
+                if persist_correction {
+                    if let Ok(serialized) = serde_json::to_string_pretty(&cfg) {
+                        let _ = std::fs::write(path, serialized);
+                    }
+                }
             }
         }
         Ok(cfg)
@@ -427,7 +454,7 @@ impl ConfigManager {
     pub fn read_from_disk() -> Option<AppConfig> {
         let path = get_config_path();
         if path.exists() {
-            Self::read_from_file(&path).ok()
+            Self::read_from_file(&path, false).ok()
         } else {
             None
         }
