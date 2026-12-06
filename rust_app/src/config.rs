@@ -103,14 +103,219 @@ pub fn get_config_path() -> PathBuf {
     get_base_dir().join("config.json")
 }
 
+/// A local IPv4 adapter as reported by Windows.
+#[derive(Debug, Clone)]
+pub struct LanInterface {
+    pub ip: std::net::Ipv4Addr,
+    pub description: String,
+    pub if_type: u32,
+    pub has_gateway: bool,
+}
+
+impl LanInterface {
+    /// True for adapters that are almost certainly a VPN tunnel, a virtual
+    /// switch or a loopback helper rather than the physical home/office LAN.
+    pub fn is_virtual(&self) -> bool {
+        adapter_is_virtual(&self.description, self.if_type)
+    }
+}
+
+/// Classifies an adapter by its IANA ifType and description.
+///
+/// Remote-access VPNs show up either as a tunnel/PPP adapter or as a virtual
+/// miniport whose description names the client, so both signals are checked.
+fn adapter_is_virtual(description: &str, if_type: u32) -> bool {
+    // PPP, loopback, propVirtual and tunnel interfaces never carry the LAN.
+    const NON_LAN_TYPES: &[u32] = &[23, 24, 53, 131];
+    if NON_LAN_TYPES.contains(&if_type) {
+        return true;
+    }
+
+    let description = description.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "vpn",
+        "tap-",
+        "tap windows",
+        "wintun",
+        "wireguard",
+        "tunnel",
+        "tailscale",
+        "zerotier",
+        "openvpn",
+        "nordvpn",
+        "proton",
+        "mullvad",
+        "expressvpn",
+        "surfshark",
+        "hamachi",
+        "radmin",
+        "virtual",
+        "vmware",
+        "virtualbox",
+        "hyper-v",
+        "vethernet",
+        "docker",
+        "wsl",
+        "loopback",
+        "bluetooth",
+        "teredo",
+        "isatap",
+        "6to4",
+    ];
+    MARKERS.iter().any(|marker| description.contains(marker))
+}
+
+/// Preference score for a LAN candidate. Physical Wi-Fi/Ethernet wins over
+/// anything virtual; a default gateway and a private address break ties.
+fn adapter_score(interface: &LanInterface) -> i32 {
+    if interface.is_virtual() {
+        return -1000;
+    }
+    let mut score = 0;
+    if matches!(interface.if_type, 6 | 71) {
+        score += 100;
+    }
+    if interface.has_gateway {
+        score += 40;
+    }
+    if interface.ip.is_private() {
+        score += 20;
+    }
+    score
+}
+
+/// Reads the local IPv4 table straight from Windows.
+#[cfg(windows)]
+fn enumerate_adapters() -> Vec<LanInterface> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersInfo, IP_ADAPTER_INFO, IP_ADDR_STRING,
+    };
+
+    // ERROR_BUFFER_OVERFLOW tells us the required size on the first call.
+    let mut size: u32 = 16 * 1024;
+    let mut buffer = vec![0u8; size as usize];
+    let mut result = unsafe {
+        GetAdaptersInfo(
+            buffer.as_mut_ptr() as *mut IP_ADAPTER_INFO,
+            &mut size,
+        )
+    };
+    if result == 111 {
+        buffer.resize(size as usize, 0);
+        result = unsafe {
+            GetAdaptersInfo(
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_INFO,
+                &mut size,
+            )
+        };
+    }
+    if result != 0 {
+        return Vec::new();
+    }
+
+    let mut adapters = Vec::new();
+    let mut current = buffer.as_ptr() as *const IP_ADAPTER_INFO;
+    while !current.is_null() {
+        let info = unsafe { &*current };
+        let description = c_string(&info.Description);
+        let gateway = c_string(&info.GatewayList.IpAddress.String);
+        let has_gateway = gateway
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| !ip.is_unspecified())
+            .unwrap_or(false);
+        let mut address = &info.IpAddressList as *const IP_ADDR_STRING;
+        while !address.is_null() {
+            let entry = unsafe { &*address };
+            if let Ok(ip) = c_string(&entry.IpAddress.String).parse() {
+                adapters.push(LanInterface {
+                    ip,
+                    description: description.clone(),
+                    if_type: info.Type,
+                    has_gateway,
+                });
+            }
+            address = entry.Next;
+        }
+        current = info.Next;
+    }
+    adapters
+}
+
+#[cfg(not(windows))]
+fn enumerate_adapters() -> Vec<LanInterface> {
+    Vec::new()
+}
+
+/// Decodes a fixed-size NUL-terminated ASCII buffer.
+#[cfg(windows)]
+fn c_string(buffer: &[u8]) -> String {
+    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    String::from_utf8_lossy(&buffer[..end]).trim().to_string()
+}
+
 /// Probes the local interfaces to discover the primary LAN IPv4 address.
 ///
 /// Educational note:
 /// The Python build asked the OS for all addresses of the machine name and
-/// preferred RFC-1918 ranges (192.168/16 → 172.16/12 → 10/8). The UDP
-/// "connect" trick is only a fallback: on machines with VPN/virtual adapters
-/// it can return an address the TV cannot reach.
+/// preferred RFC-1918 ranges (192.168/16 → 172.16/12 → 10/8). That is not
+/// enough on a machine with an active VPN: the tunnel often owns a 10.x
+/// address and hijacks the default route, so the DLNA server would advertise
+/// an address the TV cannot reach. We now ask Windows for the adapter table
+/// and prefer a physical Wi-Fi/Ethernet interface, ignoring tunnels and
+/// virtual miniports. The hostname probe stays as a last-resort fallback.
 pub fn detect_lan_ip() -> String {
+    if let Some(interface) = enumerate_adapters()
+        .into_iter()
+        .filter(is_usable_candidate)
+        .max_by_key(adapter_score)
+    {
+        return interface.ip.to_string();
+    }
+
+    detect_lan_ip_fallback()
+}
+
+/// The best physical LAN address, if one is present.
+pub fn preferred_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+    enumerate_adapters()
+        .into_iter()
+        .filter(is_usable_candidate)
+        .max_by_key(adapter_score)
+        .map(|interface| interface.ip)
+}
+
+/// True when `ip` is assigned to a VPN/virtual adapter (and to nothing else).
+/// Unknown addresses return `false` so a manually chosen LAN address survives.
+pub fn is_virtual_ip(ip: &str) -> bool {
+    let Ok(parsed) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let matches: Vec<LanInterface> = enumerate_adapters()
+        .into_iter()
+        .filter(|interface| interface.ip == parsed)
+        .collect();
+    !matches.is_empty() && matches.iter().all(LanInterface::is_virtual)
+}
+
+fn is_usable_candidate(interface: &LanInterface) -> bool {
+    !interface.ip.is_loopback()
+        && !interface.ip.is_unspecified()
+        && !interface.ip.is_link_local()
+        && !interface.is_virtual()
+}
+
+fn is_unusable_stored_ip(ip: &str) -> bool {
+    let Ok(parsed) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return true;
+    };
+    parsed.is_loopback()
+        || parsed.is_unspecified()
+        || parsed.is_link_local()
+        || is_virtual_ip(ip)
+}
+
+/// Last-resort detection for machines where the adapter table is unavailable.
+fn detect_lan_ip_fallback() -> String {
     use std::net::ToSocketAddrs;
 
     let mut addrs: Vec<String> = Vec::new();
@@ -200,8 +405,13 @@ impl ConfigManager {
         let mut content = String::new();
         file.read_to_string(&mut content)?;
         let mut cfg: AppConfig = serde_json::from_str(&content)?;
-        if cfg.computer_ip.is_empty() {
-            cfg.computer_ip = detect_lan_ip();
+        // A config saved while a VPN was up may hold the tunnel address.
+        // Re-detect so the proxy and DLNA server advertise the physical LAN.
+        if is_unusable_stored_ip(&cfg.computer_ip) {
+            let detected = detect_lan_ip();
+            if detected != "127.0.0.1" {
+                cfg.computer_ip = detected;
+            }
         }
         Ok(cfg)
     }
@@ -240,5 +450,20 @@ impl ConfigManager {
         let mut file = File::create(&self.path)?;
         file.write_all(serialized.as_bytes())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn virtual_adapters_are_recognised() {
+        assert!(super::adapter_is_virtual("TAP-Windows Adapter V9", 6));
+        assert!(super::adapter_is_virtual("WireGuard Tunnel", 53));
+        assert!(super::adapter_is_virtual("Hyper-V Virtual Ethernet Adapter", 6));
+        assert!(!super::adapter_is_virtual("AIC8800D80 PCIe WiFi", 71));
+        assert!(!super::adapter_is_virtual(
+            "Realtek Gaming GbE Family Controller",
+            6
+        ));
     }
 }

@@ -187,7 +187,11 @@ pub fn start(cfg_mgr: ConfigManager) {
         // SSDP runs on its own OS threads: a blocking UDP read loop has no
         // business occupying an async worker.
         let (ssdp_uuid, ssdp_location) = (uuid.clone(), format!("{base_url}/desc.xml"));
-        std::thread::spawn(move || ssdp_main(ssdp_uuid, ssdp_location));
+        let ssdp_lan = ip
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+        std::thread::spawn(move || ssdp_main(ssdp_uuid, ssdp_location, ssdp_lan));
 
         // Warm the catalogue so the first Browse from the phone is instant.
         let warm = state.clone();
@@ -258,7 +262,10 @@ fn new_guid() -> String {
 
 fn lan_ip(configured: &str) -> String {
     if let Ok(ip) = configured.parse::<Ipv4Addr>() {
-        if !ip.is_loopback() && !ip.is_unspecified() {
+        if !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !crate::config::is_virtual_ip(configured)
+        {
             return configured.to_string();
         }
     }
@@ -1132,20 +1139,19 @@ fn parse_range(header: Option<&str>, size: u64) -> (u64, u64, bool, bool) {
 
 // ── SSDP ────────────────────────────────────────────────────────────────────
 
-fn ssdp_main(uuid: String, location: String) {
+fn ssdp_main(uuid: String, location: String, lan: Option<Ipv4Addr>) {
     // Announcer: its own socket, only ever sending.
     {
         let uuid = uuid.clone();
         let location = location.clone();
         std::thread::spawn(move || {
-            let socket = match UdpSocket::bind("0.0.0.0:0") {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[MediaServer] notifier socket failed: {e}");
+            let socket = match multicast_sender(lan) {
+                Some(s) => s,
+                None => {
+                    eprintln!("[MediaServer] notifier socket failed");
                     return;
                 }
             };
-            let _ = socket.set_multicast_ttl_v4(4);
             loop {
                 for (nt, usn) in notify_targets(&uuid) {
                     let msg = notify_alive(&nt, &usn, &location);
@@ -1158,7 +1164,7 @@ fn ssdp_main(uuid: String, location: String) {
         });
     }
 
-    let socket = match bind_ssdp_listener() {
+    let socket = match bind_ssdp_listener(lan) {
         Some(s) => s,
         None => {
             eprintln!(
@@ -1196,8 +1202,10 @@ fn ssdp_main(uuid: String, location: String) {
 }
 
 /// Binds `0.0.0.0:1900` with `SO_REUSEADDR` so coexisting UPnP stacks (and
-/// our own test harness) can share the SSDP port, then joins the group.
-fn bind_ssdp_listener() -> Option<UdpSocket> {
+/// our own test harness) can share the SSDP port, then joins the group on the
+/// physical LAN interface. Joining on the VPN interface would make the server
+/// invisible to TVs on the local network.
+fn bind_ssdp_listener(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
@@ -1205,8 +1213,26 @@ fn bind_ssdp_listener() -> Option<UdpSocket> {
     let addr: SocketAddr = "0.0.0.0:1900".parse().ok()?;
     socket.bind(&addr.into()).ok()?;
     let group = Ipv4Addr::new(239, 255, 255, 250);
-    socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED).ok()?;
+    let interface = lan.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    socket.join_multicast_v4(&group, &interface).ok()?;
     socket.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    Some(socket.into())
+}
+
+/// Sending socket for SSDP NOTIFY datagrams, pinned to the LAN interface.
+fn multicast_sender(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    socket.set_reuse_address(true).ok()?;
+    socket
+        .bind(&"0.0.0.0:0".parse::<SocketAddr>().ok()?.into())
+        .ok()?;
+    if let Some(ip) = lan {
+        let _ = socket.set_multicast_if_v4(&ip);
+    }
+    let _ = socket.set_multicast_ttl_v4(4);
+    let _ = socket.set_multicast_loop_v4(false);
     Some(socket.into())
 }
 

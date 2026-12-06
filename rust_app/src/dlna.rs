@@ -106,25 +106,21 @@ pub fn ssdp_search(search_target: &str, local_ip: &str, timeout: Duration) -> Ve
     );
 
     let mut locations = Vec::new();
-    let bind_addr = if local_ip.is_empty() || local_ip == "127.0.0.1" {
-        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)
-    } else if let Ok(ip) = local_ip.parse::<Ipv4Addr>() {
-        SocketAddrV4::new(ip, 0)
-    } else {
-        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)
-    };
 
-    let socket = match UdpSocket::bind(bind_addr) {
-        Ok(s) => s,
-        // The configured IP can be stale after a DHCP change. Falling back to
-        // any interface still lets the replies (which come back to whatever
-        // local port sent the probe) arrive instead of aborting the whole scan.
-        Err(_) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
-            Ok(s) => s,
-            Err(_) => return locations,
-        },
-    };
+    // Prefer the physical LAN card. A configured address that belongs to a VPN
+    // adapter must not be used for the probe, or the M-SEARCH leaves through
+    // the tunnel and no renderer ever sees it.
+    let configured = local_ip
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .filter(|_| !crate::config::is_virtual_ip(local_ip));
+    let lan = configured.or_else(crate::config::preferred_lan_ipv4);
 
+    let socket = match search_socket(lan) {
+        Some(socket) => socket,
+        None => return locations,
+    };
     let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = socket.set_multicast_ttl_v4(4);
 
@@ -163,6 +159,28 @@ pub fn ssdp_search(search_target: &str, local_ip: &str, timeout: Duration) -> Ve
     }
 
     locations
+}
+
+/// Builds the multicast probe socket.
+///
+/// It binds to `0.0.0.0` so unicast replies are accepted on whichever adapter
+/// the TV answers through, but `IP_MULTICAST_IF` pins the outgoing M-SEARCH to
+/// the physical LAN interface. Without that pin Windows follows the default
+/// route, which a VPN has usually taken over.
+fn search_socket(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    socket.set_reuse_address(true).ok()?;
+    socket
+        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
+        .ok()?;
+    if let Some(ip) = lan {
+        let _ = socket.set_multicast_if_v4(&ip);
+    }
+    let _ = socket.set_multicast_ttl_v4(4);
+    let _ = socket.set_multicast_loop_v4(false);
+    Some(socket.into())
 }
 
 /// Parses UPnP device XML description, retrieving device Friendly Name and AVTransport Control URL.
