@@ -1197,18 +1197,26 @@ fn ssdp_main(
             let mut socket: Option<UdpSocket> = None;
             let mut bound = Ipv4Addr::UNSPECIFIED;
             loop {
-                let lan = effective_lan(initial_lan);
-                let wanted = lan.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                if socket.is_none() || wanted != bound {
-                    match multicast_sender(lan) {
-                        Some(s) => {
-                            socket = Some(s);
-                            bound = wanted;
+                match effective_lan(initial_lan) {
+                    Some(lan) => {
+                        if socket.is_none() || lan != bound {
+                            match multicast_sender(Some(lan)) {
+                                Some(s) => {
+                                    socket = Some(s);
+                                    bound = lan;
+                                }
+                                None => {
+                                    eprintln!("[MediaServer] notifier socket failed");
+                                    socket = None;
+                                }
+                            }
                         }
-                        None => {
-                            eprintln!("[MediaServer] notifier socket failed");
-                            socket = None;
-                        }
+                    }
+                    // No physical interface: stay silent rather than let the
+                    // default route (a VPN tunnel) carry our announcements.
+                    None => {
+                        socket = None;
+                        bound = Ipv4Addr::UNSPECIFIED;
                     }
                 }
                 if let Some(sock) = socket.as_ref() {
@@ -1314,12 +1322,16 @@ fn current_location(location: &std::sync::RwLock<String>) -> String {
 fn bind_ssdp_listener(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
 
+    // Joining on INADDR_ANY would subscribe through whatever interface the
+    // routing table prefers — that is the VPN once it is connected. Refuse to
+    // start instead, and retry when a physical LAN appears.
+    let interface = lan?;
+
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     socket.set_reuse_address(true).ok()?;
     let addr: SocketAddr = "0.0.0.0:1900".parse().ok()?;
     socket.bind(&addr.into()).ok()?;
     let group = Ipv4Addr::new(239, 255, 255, 250);
-    let interface = lan.unwrap_or(Ipv4Addr::UNSPECIFIED);
     socket.join_multicast_v4(&group, &interface).ok()?;
     socket.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
     Some(socket.into())
@@ -1335,7 +1347,7 @@ fn multicast_sender(lan: Option<Ipv4Addr>) -> Option<UdpSocket> {
         .bind(&"0.0.0.0:0".parse::<SocketAddr>().ok()?.into())
         .ok()?;
     if let Some(ip) = lan {
-        let _ = socket.set_multicast_if_v4(&ip);
+        socket.set_multicast_if_v4(&ip).ok()?;
     }
     let _ = socket.set_multicast_ttl_v4(4);
     let _ = socket.set_multicast_loop_v4(false);
