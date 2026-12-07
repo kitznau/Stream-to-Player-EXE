@@ -756,6 +756,16 @@ unsafe fn draw_menu_header(hdc: isize, rect: &RECT) {
 }
 
 unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
+    draw_menu_status_shifted(hdc, rect, row, 0);
+}
+
+/// Draws a status row, nudging only the text by `text_dy`.
+///
+/// The status dot always stays centred in the row; the Cast target row uses
+/// the shift to line its label up with the submenu arrow, which Windows draws
+/// centred on the item rectangle while `DrawText` centres the whole line box
+/// (ascent plus descent), leaving the glyphs a couple of pixels lower.
+unsafe fn draw_menu_status_shifted(hdc: isize, rect: &RECT, row: &MenuRow, text_dy: i32) {
     let pad = scale(16);
     let mid = rect.top + (rect.bottom - rect.top) / 2;
     draw_status_dot(hdc, rect.left + pad + scale(4), mid, row.dot);
@@ -776,9 +786,9 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
         &row.label,
         RECT {
             left: label_left,
-            top: rect.top,
+            top: rect.top + text_dy,
             right: label_right,
-            bottom: rect.bottom,
+            bottom: rect.bottom + text_dy,
         },
         MENU_FONT_BODY.load(Ordering::Relaxed),
         C_TEXT,
@@ -789,9 +799,9 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
         &row.detail,
         RECT {
             left: detail_left,
-            top: rect.top,
+            top: rect.top + text_dy,
             right: rect.right - pad,
-            bottom: rect.bottom,
+            bottom: rect.bottom + text_dy,
         },
         MENU_FONT_SMALL.load(Ordering::Relaxed),
         C_MUTED,
@@ -811,8 +821,10 @@ unsafe fn draw_menu_tv_target(hdc: isize, rect: &RECT, row: &MenuRow, selected: 
     }
 
     // Same layout as the other status rows: label on the left, the active TV
-    // name right aligned against the menu's inner edge.
-    draw_menu_status(hdc, rect, row);
+    // name right aligned against the menu's inner edge. The text is lifted a
+    // couple of pixels so it lines up with the system-drawn submenu arrow,
+    // which is centred on the item rectangle.
+    draw_menu_status_shifted(hdc, rect, row, -scale(2));
 }
 
 unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
@@ -907,7 +919,7 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
         }
         RowKind::Action => {
             let selected = dis.item_state & ODS_SELECTED != 0;
-            // Special handling for TV target row
+            // Special handling for the Cast target row
             if row.id == ID_TRAY_TV {
                 draw_menu_tv_target(dis.hdc, &dis.rc_item, row, selected);
             } else {
@@ -1076,14 +1088,14 @@ fn build_menu_rows() -> Vec<MenuRow> {
         (tv_name, DotKind::Idle)
     };
 
-    // TV target row: shows the active TV; clicking opens the TV list.
+    // Cast target row: shows the active TV; hovering opens the TV list.
     let tvs = tv_targets(cfg.as_ref());
     *TV_TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = tvs.clone();
 
     rows.push(MenuRow {
         kind: RowKind::Action,
         id: ID_TRAY_TV,
-        label: "TV target".to_string(),
+        label: "Cast target".to_string(),
         detail: tv_detail,
         dot: tv_dot,
         checked: false,
