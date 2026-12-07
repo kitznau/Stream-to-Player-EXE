@@ -147,6 +147,25 @@ static ACTIVE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// The listener itself also serves `/echo`, so it can be up without a session.
 static PROXY_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// URL the TV should fetch for the active session.
+///
+/// The tray needs this to move a running cast to another TV without rebuilding
+/// the stream. It is set by `new_session` and cleared when the session ends.
+static CURRENT_PROXY_URL: LazyLock<std::sync::Mutex<Option<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// URL of the currently playing proxy stream, if a session is active.
+pub fn current_proxy_url() -> Option<String> {
+    CURRENT_PROXY_URL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_current_proxy_url(url: Option<String>) {
+    *CURRENT_PROXY_URL.lock().unwrap_or_else(|e| e.into_inner()) = url;
+}
+
 /// True while the HLS proxy listener is accepting connections.
 pub fn proxy_active() -> bool {
     PROXY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
@@ -314,6 +333,7 @@ impl HlsProxy {
                 st.session_headers = headers.clone().unwrap_or_default();
             }
             crate::hls_proxy::set_proxy_session(true);
+            set_current_proxy_url(Some(self.url_for(url).await));
             return;
         }
 
@@ -346,6 +366,8 @@ impl HlsProxy {
         if keep_alive {
             Self::spawn_keep_alive(self.state.clone(), generation, url.to_string());
         }
+
+        set_current_proxy_url(Some(self.url_for(url).await));
     }
 
     /// Enables or disables the 15-second playlist ping for the next session.
@@ -694,6 +716,7 @@ impl HlsProxy {
             PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             ACTIVE_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
             set_proxy_session(false);
+            set_current_proxy_url(None);
             return;
         }
 
@@ -713,6 +736,7 @@ impl HlsProxy {
         PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         ACTIVE_PORT.store(0, std::sync::atomic::Ordering::Relaxed);
         set_proxy_session(false);
+        set_current_proxy_url(None);
     }
 
     /// Drops the current stream but keeps the listener (and `/echo`) alive.
@@ -736,6 +760,7 @@ impl HlsProxy {
             st.master_text = None;
             drop(st);
             set_proxy_session(false);
+            set_current_proxy_url(None);
             return;
         }
 
@@ -747,6 +772,7 @@ impl HlsProxy {
             st.master_text = None;
         }
         set_proxy_session(false);
+        set_current_proxy_url(None);
     }
 
 async fn handle_request(
@@ -877,6 +903,7 @@ async fn handle_request(
                 st.master_text = None;
             }
             crate::hls_proxy::set_proxy_session(false);
+            crate::hls_proxy::set_current_proxy_url(None);
             crate::status::set_stream_title(None);
 
             let resp = Response::builder()

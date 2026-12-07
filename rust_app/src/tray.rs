@@ -25,17 +25,37 @@ pub const ID_TRAY_AUTOSTART: usize = 1007;
 pub const ID_TRAY_DLNA: usize = 1009;
 pub const ID_TRAY_REMUX: usize = 1010;
 pub const ID_TRAY_TV: usize = 1011;
+/// First command id of the dynamically built "Switch TV" rows.
+const ID_TRAY_TV_BASE: usize = 3000;
+/// Upper bound on listed TVs (keeps the popup usable on busy networks).
+const ID_TRAY_TV_MAX: usize = 12;
 
 const MF_CHECKED: u32 = 0x00000008;
 const MF_OWNERDRAW: u32 = 0x00000100;
+const MF_POPUP: u32 = 0x00000010;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const NIN_KEYSELECT: u32 = 0x0401;
 const WM_MEASUREITEM: u32 = 0x002C;
 const WM_DRAWITEM: u32 = 0x002B;
 const ODT_MENU: u32 = 1;
 const ODS_SELECTED: u32 = 0x0001;
-const MB_YESNO: u32 = 0x00000004;
-const MB_ICONQUESTION: u32 = 0x00000020;
+
+// Exit confirmation, rendered by the native Windows task dialog so it matches
+// the rest of Windows 11 (rounded corners, system typography, standard buttons).
+const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
+const TDF_SIZE_TO_CONTENT: u32 = 0x0100_0000;
+const TD_WARNING_ICON: isize = 0xFFFF;
+const CONFIRM_BUTTON_EXIT: i32 = 101;
+const CONFIRM_BUTTON_CANCEL: i32 = 102;
+const TDN_CREATED: u32 = 0;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const HWND_TOPMOST: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 const IDYES: i32 = 6;
 
 // Owner-drawn menu surface, authored in 96-DPI logical units.
@@ -88,12 +108,14 @@ static MENU_FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
 static MENU_FONT_ICON: AtomicIsize = AtomicIsize::new(0);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct POINT {
     x: i32,
     y: i32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct RECT {
     left: i32,
     top: i32,
@@ -141,10 +163,11 @@ struct MENUINFO {
     dw_menu_data: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum RowKind {
     Header,
     Status,
+    Caption,
     Separator,
     Action,
     Spacer,
@@ -158,6 +181,7 @@ enum DotKind {
     Idle,
 }
 
+#[derive(Clone)]
 struct MenuRow {
     kind: RowKind,
     id: usize,
@@ -172,6 +196,7 @@ impl MenuRow {
         match self.kind {
             RowKind::Header => MENU_HEADER_H,
             RowKind::Status => MENU_STATUS_H,
+            RowKind::Caption => 24,
             RowKind::Separator => MENU_SEP_H,
             RowKind::Action => MENU_ACTION_H,
             RowKind::Spacer => MENU_BOTTOM_PAD,
@@ -180,6 +205,19 @@ impl MenuRow {
 }
 
 static MENU_ROWS: LazyLock<Mutex<Vec<MenuRow>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// A TV the tray can switch to, resolved from the cached discovery list.
+#[derive(Clone)]
+struct TvTarget {
+    id: usize,
+    name: String,
+    control_url: String,
+    host: String,
+    port: Option<u16>,
+}
+
+/// Targets behind the dynamic "Switch TV" rows of the currently open menu.
+static TV_TARGETS: LazyLock<Mutex<Vec<TvTarget>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 #[repr(C)]
 struct MSG {
@@ -205,6 +243,47 @@ struct WNDCLASSEXW {
     lpsz_menu_name: *const u16,
     lpsz_class_name: *const u16,
     h_icon_sm: isize,
+}
+
+#[repr(C, packed(1))]
+struct TASKDIALOG_BUTTON {
+    n_button_id: i32,
+    psz_button_text: *const u16,
+}
+
+/// Mirrors `TASKDIALOGCONFIG` from `commctrl.h`. The icon fields are unions of
+/// `HICON`/`PCWSTR`, both pointer-sized, so a single `isize` is exact. The
+/// header packs this struct to one byte (unlike most Win32 structs), hence the
+/// explicit `packed(1)`; without it `cbSize` and every offset are wrong and
+/// `TaskDialogIndirect` fails with `E_INVALIDARG`.
+#[repr(C, packed(1))]
+struct TASKDIALOGCONFIG {
+    cb_size: u32,
+    hwnd_parent: isize,
+    h_instance: isize,
+    dw_flags: u32,
+    dw_common_buttons: u32,
+    psz_window_title: *const u16,
+    h_main_icon: isize,
+    psz_main_instruction: *const u16,
+    psz_content: *const u16,
+    c_buttons: u32,
+    p_buttons: *const TASKDIALOG_BUTTON,
+    n_default_button: i32,
+    c_radio_buttons: u32,
+    p_radio_buttons: *const TASKDIALOG_BUTTON,
+    n_default_radio_button: i32,
+    psz_verification_text: *const u16,
+    psz_expanded_information: *const u16,
+    psz_expanded_control_text: *const u16,
+    psz_collapsed_control_text: *const u16,
+    h_footer_icon: isize,
+    psz_footer: *const u16,
+    pf_callback: Option<
+        unsafe extern "system" fn(isize, u32, usize, isize, isize) -> i32,
+    >,
+    lp_callback_data: isize,
+    cx_width: u32,
 }
 
 #[repr(C)]
@@ -259,6 +338,17 @@ extern "system" {
     fn DestroyMenu(hMenu: isize) -> i32;
     fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     fn SetForegroundWindow(hWnd: isize) -> i32;
+    fn BringWindowToTop(hWnd: isize) -> i32;
+    fn SendMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
     fn PostMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> i32;
     fn PostQuitMessage(nExitCode: i32);
     fn DefWindowProcW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;
@@ -291,8 +381,8 @@ extern "system" {
         load: u32,
     ) -> isize;
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
-    fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     fn GetDpiForSystem() -> u32;
+    fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     fn SetMenuInfo(hMenu: isize, lpcmi: *const MENUINFO) -> i32;
     fn CreateFontW(
         nHeight: i32,
@@ -332,6 +422,16 @@ extern "system" {
         istep: u32,
         flicker_brush: isize,
         flags: u32,
+    ) -> i32;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn TaskDialogIndirect(
+        pTaskConfig: *const TASKDIALOGCONFIG,
+        pnButton: *mut i32,
+        pnRadioButton: *mut i32,
+        pfVerificationFlagChecked: *mut i32,
     ) -> i32;
 }
 
@@ -567,6 +667,9 @@ unsafe fn draw_action_icon(hdc: isize, id: usize, x: i32, y: i32, size: i32, col
         ID_TRAY_SETTINGS => draw_glyph(hdc, '\u{E713}', x, y, size, color),
         ID_TRAY_REGISTER => draw_glyph(hdc, '\u{E774}', x, y, size, color),
         ID_TRAY_QUIT => draw_glyph(hdc, '\u{E7E8}', x, y, size, color),
+        id if (ID_TRAY_TV_BASE..ID_TRAY_TV_BASE + ID_TRAY_TV_MAX).contains(&id) => {
+            draw_glyph(hdc, '\u{E7F4}', x, y, size, color)
+        }
         _ => {}
     }
 }
@@ -696,6 +799,22 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
     );
 }
 
+unsafe fn draw_menu_tv_target(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
+    if selected {
+        let (l, t, r, b) = (
+            rect.left + scale(6),
+            rect.top + scale(2),
+            rect.right - scale(6),
+            rect.bottom - scale(2),
+        );
+        round_rect_fill(hdc, l, t, r, b, scale(7), C_ACCENT_SOFT);
+    }
+
+    // Same layout as the other status rows: label on the left, the active TV
+    // name right aligned against the menu's inner edge.
+    draw_menu_status(hdc, rect, row);
+}
+
 unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
     let quit = row.id == ID_TRAY_QUIT;
     if selected {
@@ -743,34 +862,57 @@ unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: boo
         if quit && selected { C_DANGER } else { C_TEXT },
         DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
+}
 
-    if row.checked {
-        let check_size = scale(14);
-        draw_glyph(
-            hdc,
-            '\u{E73E}',
-            rect.right - scale(16) - check_size,
-            rect.top + ((rect.bottom - rect.top) - check_size) / 2,
-            check_size,
-            C_ACCENT,
-        );
+
+
+/// Resolves the row behind an owner-draw item.
+///
+/// Ordinary rows pass `index + 1` as their item data. A popup item's data is
+/// replaced by the submenu handle (or zero), so anything outside the model is
+/// the TV row.
+fn menu_row_for_item_data(data: usize) -> Option<MenuRow> {
+    let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if data >= 1 && data <= rows.len() {
+        rows.get(data - 1).cloned()
+    } else {
+        rows.iter().find(|r| r.id == ID_TRAY_TV).cloned()
     }
 }
 
 unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
-    let index = dis.item_data.saturating_sub(1);
-    let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(row) = rows.get(index) else {
+    let Some(row) = menu_row_for_item_data(dis.item_data) else {
         return;
     };
+    let row = &row;
 
     fill_rect(dis.hdc, &dis.rc_item, C_WHITE);
     match row.kind {
         RowKind::Header => draw_menu_header(dis.hdc, &dis.rc_item),
         RowKind::Status => draw_menu_status(dis.hdc, &dis.rc_item, row),
+        RowKind::Caption => {
+            draw_text(
+                dis.hdc,
+                &row.label,
+                RECT {
+                    left: dis.rc_item.left + scale(16),
+                    top: dis.rc_item.top,
+                    right: dis.rc_item.right - scale(16),
+                    bottom: dis.rc_item.bottom,
+                },
+                MENU_FONT_SMALL.load(Ordering::Relaxed),
+                C_MUTED,
+                DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
         RowKind::Action => {
             let selected = dis.item_state & ODS_SELECTED != 0;
-            draw_menu_action(dis.hdc, &dis.rc_item, row, selected);
+            // Special handling for TV target row
+            if row.id == ID_TRAY_TV {
+                draw_menu_tv_target(dis.hdc, &dis.rc_item, row, selected);
+            } else {
+                draw_menu_action(dis.hdc, &dis.rc_item, row, selected);
+            }
         }
         RowKind::Separator => {
             let y = dis.rc_item.top + (dis.rc_item.bottom - dis.rc_item.top) / 2;
@@ -792,6 +934,66 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
 /// Collapses newlines and repeated spaces so a media title stays on one line.
 fn clean_title(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Adds one TV to `targets` unless the same control URL is already listed.
+fn push_tv(targets: &mut Vec<TvTarget>, name: &str, control_url: &str) {
+    let url = control_url.trim();
+    if url.is_empty() || targets.iter().any(|t| t.control_url == url) {
+        return;
+    }
+    let (host, port) = match reqwest::Url::parse(url) {
+        Ok(parsed) => (
+            parsed.host_str().unwrap_or_default().to_string(),
+            parsed.port(),
+        ),
+        Err(_) => (String::new(), None),
+    };
+    let label = name.trim();
+    targets.push(TvTarget {
+        id: ID_TRAY_TV_BASE + targets.len(),
+        name: if label.is_empty() {
+            url.to_string()
+        } else {
+            label.to_string()
+        },
+        control_url: url.to_string(),
+        host,
+        port,
+    });
+}
+
+/// TVs offered by the tray: the cached discovery list plus the saved target.
+fn tv_targets(cfg: Option<&crate::config::AppConfig>) -> Vec<TvTarget> {
+    let path = std::env::temp_dir().join("stream_to_player_devices.txt");
+    let mut targets: Vec<TvTarget> = Vec::new();
+
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if targets.len() >= ID_TRAY_TV_MAX {
+                break;
+            }
+            if let Some((name, url)) = line.split_once('\t') {
+                push_tv(&mut targets, name, url);
+            }
+        }
+    }
+
+    // The saved target must stay selectable even before a discovery run.
+    if let Some(cfg) = cfg {
+        let url = cfg.dlna_control_url.trim();
+        if !url.is_empty() {
+            let name = if cfg.dlna_friendly_name.trim().is_empty() {
+                cfg.dlna_host.trim()
+            } else {
+                cfg.dlna_friendly_name.trim()
+            };
+            push_tv(&mut targets, name, url);
+        }
+    }
+
+    targets.truncate(ID_TRAY_TV_MAX);
+    targets
 }
 
 /// Builds the menu model from live state. The owner-draw callbacks look rows up
@@ -873,14 +1075,20 @@ fn build_menu_rows() -> Vec<MenuRow> {
     } else {
         (tv_name, DotKind::Idle)
     };
+
+    // TV target row: shows the active TV; clicking opens the TV list.
+    let tvs = tv_targets(cfg.as_ref());
+    *TV_TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = tvs.clone();
+
     rows.push(MenuRow {
-        kind: RowKind::Status,
+        kind: RowKind::Action,
         id: ID_TRAY_TV,
         label: "TV target".to_string(),
         detail: tv_detail,
         dot: tv_dot,
         checked: false,
     });
+
     rows.push(MenuRow {
         kind: RowKind::Status,
         id: ID_TRAY_PLAYER,
@@ -1022,13 +1230,15 @@ fn build_menu_rows() -> Vec<MenuRow> {
 }
 
 /// Creates the popup menu and the white background brush it owns.
-unsafe fn build_tray_menu() -> (isize, isize) {
+/// Returns (main_menu, background_brush, tv_submenu_or_zero)
+unsafe fn build_tray_menu() -> (isize, isize, isize) {
     let h_menu = CreatePopupMenu();
     if h_menu == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
 
-    *MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()) = build_menu_rows();
+    let rows = build_menu_rows();
+    *MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()) = rows.clone();
     ensure_menu_fonts();
 
     let background = CreateSolidBrush(C_WHITE);
@@ -1043,7 +1253,8 @@ unsafe fn build_tray_menu() -> (isize, isize) {
     };
     SetMenuInfo(h_menu, &info);
 
-    let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tv_submenu: isize = 0;
+
     for (index, row) in rows.iter().enumerate() {
         let mut flags = MF_OWNERDRAW;
         if row.kind != RowKind::Action {
@@ -1052,13 +1263,56 @@ unsafe fn build_tray_menu() -> (isize, isize) {
         if row.checked {
             flags |= MF_CHECKED;
         }
+
+        // The TV row owns a real submenu so Windows opens it beside the main
+        // menu on hover and keeps the parent menu visible while it is shown.
+        if row.id == ID_TRAY_TV {
+            let tvs = TV_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if tvs.len() >= 2 {
+                tv_submenu = CreatePopupMenu();
+                if tv_submenu != 0 {
+                    let sub_info = MENUINFO {
+                        cb_size: std::mem::size_of::<MENUINFO>() as u32,
+                        f_mask: MIM_BACKGROUND,
+                        dw_style: 0,
+                        cy_max: 0,
+                        hbr_back: background,
+                        dw_context_help_id: 0,
+                        dw_menu_data: 0,
+                    };
+                    SetMenuInfo(tv_submenu, &sub_info);
+
+                    let current_url = read_config()
+                        .map(|c| c.dlna_control_url.trim().to_string())
+                        .unwrap_or_default();
+                    for tv in tvs.iter() {
+                        let mut sub_flags = 0u32;
+                        if tv.control_url == current_url {
+                            sub_flags |= MF_CHECKED;
+                        }
+                        let label = to_wide_null(&tv.name);
+                        AppendMenuW(tv_submenu, sub_flags, tv.id, label.as_ptr());
+                    }
+
+                    flags |= MF_POPUP;
+                    AppendMenuW(
+                        h_menu,
+                        flags,
+                        tv_submenu as usize,
+                        (index + 1) as *const u16,
+                    );
+                    continue;
+                }
+            }
+        }
+
         AppendMenuW(h_menu, flags, row.id, (index + 1) as *const u16);
     }
-    (h_menu, background)
+    (h_menu, background, tv_submenu)
 }
 
 unsafe fn show_tray_menu(hwnd: isize) {
-    let (h_menu, background) = build_tray_menu();
+    let (h_menu, background, tv_submenu) = build_tray_menu();
     if h_menu == 0 {
         return;
     }
@@ -1077,11 +1331,105 @@ unsafe fn show_tray_menu(hwnd: isize) {
     );
     PostMessageW(hwnd, 0, 0, 0);
     DestroyMenu(h_menu);
+    if tv_submenu != 0 {
+        DestroyMenu(tv_submenu);
+    }
     if background != 0 {
         DeleteObject(background);
     }
     MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     destroy_menu_fonts();
+}
+
+/// Persists a newly selected TV and, when a cast is live, moves it there.
+///
+/// The tray runs on a plain thread, so the config write and the DLNA handover
+/// happen on a short-lived runtime of their own.
+fn switch_tv(id: usize) {
+    let target = TV_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|t| t.id == id)
+        .cloned();
+    let Some(target) = target else {
+        return;
+    };
+    let Some(cfg_mgr) = CONFIG.get().cloned() else {
+        return;
+    };
+
+    let old = read_config()
+        .map(|c| c.dlna_control_url)
+        .unwrap_or_default();
+    if old == target.control_url {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+
+        rt.block_on(async move {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let chosen = target.clone();
+            cfg_mgr
+                .update(|c| {
+                    c.dlna_control_url = chosen.control_url.clone();
+                    c.dlna_friendly_name = chosen.name.clone();
+                    if !chosen.host.is_empty() {
+                        c.dlna_host = chosen.host.clone();
+                    }
+                    if chosen.port.is_some() {
+                        c.dlna_port = chosen.port;
+                    }
+                    c.dlna_last_discovered = now;
+                })
+                .await
+                .ok();
+
+            crate::logging::log_line(&format!(
+                "tray: switch TV -> '{}' {}",
+                target.name, target.control_url
+            ));
+
+            if crate::hls_proxy::proxy_session_active() {
+                if let Some(proxy_url) = crate::hls_proxy::current_proxy_url() {
+                    let title = crate::status::stream_title();
+                    let title = if title.trim().is_empty() {
+                        "Video".to_string()
+                    } else {
+                        title
+                    };
+                    if !old.is_empty() {
+                        let _ = crate::dlna::dlna_stop_target(&old).await;
+                        crate::dlna::stop_keepalive_for_target(&old).await;
+                    }
+                    let result = crate::dlna::dlna_cast(
+                        &cfg_mgr,
+                        proxy_url,
+                        &title,
+                        Some(&target.control_url),
+                    )
+                    .await;
+                    let ok = result
+                        .get("success")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    crate::logging::log_line(&format!("tray: switch cast success={ok}"));
+                }
+            } else {
+                let _ = crate::dlna::check_dlna_availability(&target.control_url).await;
+            }
+        });
+    });
 }
 
 /// True while something is playing or converting, i.e. a quit that would
@@ -1096,18 +1444,112 @@ fn playback_busy() -> bool {
         || beacon.remux
 }
 
-/// Asks before an exit that would kill active playback or a remux job.
-unsafe fn confirm_quit(hwnd: isize) -> bool {
-    let text = to_wide_null("Playback is active. Stop it and quit Stream to Player?");
-    let caption = to_wide_null("Stream to Player");
-    MessageBoxW(
-        hwnd,
-        text.as_ptr(),
-        caption.as_ptr(),
-        MB_YESNO | MB_ICONQUESTION,
-    ) == IDYES
+/// Brings the task dialog to the foreground and keeps it there for the short
+/// lifetime of the confirmation, even when the tray menu was dismissed by a
+/// click that did not hand our process the foreground lock.
+unsafe extern "system" fn confirm_callback(
+    hwnd: isize,
+    msg: u32,
+    _w_param: usize,
+    _l_param: isize,
+    _data: isize,
+) -> i32 {
+    if msg == TDN_CREATED {
+        // The task dialog reuses the main icon for its title bar; swap in the
+        // application icon so the caption matches the settings window.
+        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16);
+        if icon != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon);
+        }
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+    0
 }
 
+/// Asks before an exit that would kill active playback or a remux job.
+///
+/// Uses the native Windows task dialog (Common Controls v6), so the prompt has
+/// the same rounded, light chrome as the rest of Windows 11 instead of a
+/// custom-drawn look-alike.
+unsafe fn confirm_quit(_hwnd: isize) -> bool {
+    let title = to_wide_null("Stream to Player");
+    let instruction = to_wide_null("Exit Stream to Player?");
+    let content = to_wide_null(
+        "Playback is active. Stopping it will end the current cast and close the app.",
+    );
+    let exit_text = to_wide_null("Exit");
+    let cancel_text = to_wide_null("Cancel");
+
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            n_button_id: CONFIRM_BUTTON_EXIT,
+            psz_button_text: exit_text.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            n_button_id: CONFIRM_BUTTON_CANCEL,
+            psz_button_text: cancel_text.as_ptr(),
+        },
+    ];
+
+    let config = TASKDIALOGCONFIG {
+        cb_size: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwnd_parent: 0,
+        h_instance: GetModuleHandleW(std::ptr::null()),
+        dw_flags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT,
+        dw_common_buttons: 0,
+        psz_window_title: title.as_ptr(),
+        h_main_icon: TD_WARNING_ICON,
+        psz_main_instruction: instruction.as_ptr(),
+        psz_content: content.as_ptr(),
+        c_buttons: buttons.len() as u32,
+        p_buttons: buttons.as_ptr(),
+        // Enter and the initial focus both resolve to the safe choice.
+        n_default_button: CONFIRM_BUTTON_CANCEL,
+        c_radio_buttons: 0,
+        p_radio_buttons: std::ptr::null(),
+        n_default_radio_button: 0,
+        psz_verification_text: std::ptr::null(),
+        psz_expanded_information: std::ptr::null(),
+        psz_expanded_control_text: std::ptr::null(),
+        psz_collapsed_control_text: std::ptr::null(),
+        h_footer_icon: 0,
+        psz_footer: std::ptr::null(),
+        pf_callback: Some(confirm_callback),
+        lp_callback_data: 0,
+        cx_width: 0,
+    };
+
+    let mut button: i32 = CONFIRM_BUTTON_CANCEL;
+    let hr = TaskDialogIndirect(
+        &config,
+        &mut button,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    crate::logging::log_line(&format!(
+        "confirm: task dialog hr=0x{:08X} button={button}",
+        hr as u32
+    ));
+    if hr >= 0 {
+        return button == CONFIRM_BUTTON_EXIT;
+    }
+
+    // Pre-Vista fallback: keep the confirmation usable even without
+    // Common Controls v6.
+    let text = to_wide_null("Playback is active. Stop it and quit Stream to Player?");
+    MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES
+}
 unsafe extern "system" fn tray_window_proc(
     hwnd: isize,
     msg: u32,
@@ -1135,9 +1577,7 @@ unsafe extern "system" fn tray_window_proc(
         WM_MEASUREITEM => {
             let measure = &mut *(l_param as *mut MEASUREITEMSTRUCT);
             if measure.ctl_type == ODT_MENU {
-                let index = measure.item_data.saturating_sub(1);
-                let rows = MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(row) = rows.get(index) {
+                if let Some(row) = menu_row_for_item_data(measure.item_data) {
                     measure.item_width = scale(MENU_W) as u32;
                     measure.item_height = scale(row.height()) as u32;
                 }
@@ -1164,9 +1604,20 @@ unsafe extern "system" fn tray_window_proc(
                 if crate::firefox::register_native_host().is_ok() {
                     mark_firefox_registered();
                 }
+            } else if cmd_id == ID_TRAY_TV {
+                // The TV row owns a submenu; a plain click just opens it.
+            } else if (ID_TRAY_TV_BASE..ID_TRAY_TV_BASE + ID_TRAY_TV_MAX).contains(&cmd_id) {
+                switch_tv(cmd_id);
             } else if cmd_id == ID_TRAY_QUIT {
+                crate::logging::log_line(&format!(
+                    "tray: quit requested busy={}",
+                    playback_busy()
+                ));
                 if !playback_busy() || confirm_quit(hwnd) {
+                    crate::logging::log_line("tray: exiting");
                     DestroyWindow(hwnd);
+                } else {
+                    crate::logging::log_line("tray: quit cancelled");
                 }
             }
             0
@@ -1178,6 +1629,8 @@ unsafe extern "system" fn tray_window_proc(
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
     }
 }
+
+
 
 /// Spawns and manages the Win32 message loop and tray icon in a dedicated OS thread.
 pub fn run_tray_thread(
@@ -1227,7 +1680,11 @@ pub fn run_tray_thread(
             h_icon_sm: h_icon,
         };
 
-        RegisterClassExW(&wnd_class);
+        let atom = RegisterClassExW(&wnd_class);
+        crate::logging::log_line(&format!(
+            "tray: RegisterClassExW atom={atom} err={:?}",
+            std::io::Error::last_os_error()
+        ));
 
         // HWND_MESSAGE (-3) creates a message-only hidden window
         let hwnd = CreateWindowExW(
@@ -1246,8 +1703,13 @@ pub fn run_tray_thread(
         );
 
         if hwnd == 0 {
+            crate::logging::log_line(&format!(
+                "tray: CreateWindowExW failed: {:?}",
+                std::io::Error::last_os_error()
+            ));
             return;
         }
+        crate::logging::log_line(&format!("tray: message window hwnd={hwnd}"));
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
