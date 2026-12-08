@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- res/drawable/ic_app_logo.xml — Larger app logo with golden circle -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Solid dark background filling canvas -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M12,0A12,12 0,1,1 0,12A12,12 0,0,1 12,0z" />
+    <!-- Golden outer circle -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD700"
+        android:strokeWidth="2.2"
+        android:pathData="M12,1.2A10.8,10.8 0,1,1 1.2,12A10.8,10.8 0,0,1 12,1.2z" />
+    <!-- Larger inner play symbol -->
+    <path
+        android:fillColor="#FFD700"
+        android:pathData="M8.5,17V7l10,5 -10,5z" />
+</vector>
