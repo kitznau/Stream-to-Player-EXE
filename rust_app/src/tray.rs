@@ -760,11 +760,11 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
 /// Vertical centre of the glyphs drawn by a single-line `DT_VCENTER` call.
 ///
 /// `DrawText` centres the whole line box (ascent plus descent) in the
-/// rectangle, so the visible glyphs sit a couple of pixels below the geometric
-/// centre. Icons are placed on this line so they sit level with the label
-/// instead of floating above it.
+/// rectangle, so the visible glyphs sit a pixel below the geometric centre.
+/// Icons are placed on this line so they sit level with the label instead of
+/// floating above it.
 fn text_mid(rect: &RECT) -> i32 {
-    rect.top + (rect.bottom - rect.top) / 2 + scale(2)
+    rect.top + (rect.bottom - rect.top) / 2 + scale(1)
 }
 
 /// Draws a status row, nudging only the text by `text_dy`.
@@ -775,8 +775,10 @@ fn text_mid(rect: &RECT) -> i32 {
 /// (ascent plus descent), leaving the glyphs a couple of pixels lower.
 unsafe fn draw_menu_status_shifted(hdc: isize, rect: &RECT, row: &MenuRow, text_dy: i32) {
     let pad = scale(16);
+    // Every icon shares one centre line (x = 24): header logo, status dots and
+    // action glyphs. Labels start at x = 40, an 8 px gap after the 16 px icons.
     let mid = text_mid(rect) + text_dy;
-    draw_status_dot(hdc, rect.left + pad + scale(4), mid, row.dot);
+    draw_status_dot(hdc, rect.left + scale(24), mid, row.dot);
 
     // The label keeps its natural width; a long media title is ellipsized
     // instead of squeezing "Media server" into an unreadable stub.
@@ -787,7 +789,7 @@ unsafe fn draw_menu_status_shifted(hdc: isize, rect: &RECT, row: &MenuRow, text_
         .min(scale(204))
         .min(max_detail);
     let detail_left = rect.right - pad - detail_w;
-    let label_left = rect.left + pad + scale(18);
+    let label_left = rect.left + scale(40);
     let label_right = (detail_left - scale(10)).max(label_left);
     draw_text(
         hdc,
