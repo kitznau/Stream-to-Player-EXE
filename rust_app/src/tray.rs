@@ -167,7 +167,6 @@ struct MENUINFO {
 enum RowKind {
     Header,
     Status,
-    Caption,
     Separator,
     Action,
     Spacer,
@@ -196,7 +195,6 @@ impl MenuRow {
         match self.kind {
             RowKind::Header => MENU_HEADER_H,
             RowKind::Status => MENU_STATUS_H,
-            RowKind::Caption => 24,
             RowKind::Separator => MENU_SEP_H,
             RowKind::Action => MENU_ACTION_H,
             RowKind::Spacer => MENU_BOTTOM_PAD,
@@ -759,15 +757,25 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
     draw_menu_status_shifted(hdc, rect, row, 0);
 }
 
+/// Vertical centre of the glyphs drawn by a single-line `DT_VCENTER` call.
+///
+/// `DrawText` centres the whole line box (ascent plus descent) in the
+/// rectangle, so the visible glyphs sit a couple of pixels below the geometric
+/// centre. Icons are placed on this line so they sit level with the label
+/// instead of floating above it.
+fn text_mid(rect: &RECT) -> i32 {
+    rect.top + (rect.bottom - rect.top) / 2 + scale(2)
+}
+
 /// Draws a status row, nudging only the text by `text_dy`.
 ///
-/// The status dot always stays centred in the row; the Cast target row uses
+/// The status dot follows the same line as the text; the Cast target row uses
 /// the shift to line its label up with the submenu arrow, which Windows draws
 /// centred on the item rectangle while `DrawText` centres the whole line box
 /// (ascent plus descent), leaving the glyphs a couple of pixels lower.
 unsafe fn draw_menu_status_shifted(hdc: isize, rect: &RECT, row: &MenuRow, text_dy: i32) {
     let pad = scale(16);
-    let mid = rect.top + (rect.bottom - rect.top) / 2;
+    let mid = text_mid(rect) + text_dy;
     draw_status_dot(hdc, rect.left + pad + scale(4), mid, row.dot);
 
     // The label keeps its natural width; a long media title is ellipsized
@@ -849,7 +857,7 @@ unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: boo
 
     let icon_size = scale(16);
     let icon_x = rect.left + scale(16);
-    let icon_y = rect.top + ((rect.bottom - rect.top) - icon_size) / 2;
+    let icon_y = text_mid(rect) - icon_size / 2;
     let icon_color = if quit && selected {
         C_DANGER
     } else if selected || row.checked {
@@ -902,21 +910,6 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
     match row.kind {
         RowKind::Header => draw_menu_header(dis.hdc, &dis.rc_item),
         RowKind::Status => draw_menu_status(dis.hdc, &dis.rc_item, row),
-        RowKind::Caption => {
-            draw_text(
-                dis.hdc,
-                &row.label,
-                RECT {
-                    left: dis.rc_item.left + scale(16),
-                    top: dis.rc_item.top,
-                    right: dis.rc_item.right - scale(16),
-                    bottom: dis.rc_item.bottom,
-                },
-                MENU_FONT_SMALL.load(Ordering::Relaxed),
-                C_MUTED,
-                DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        }
         RowKind::Action => {
             let selected = dis.item_state & ODS_SELECTED != 0;
             // Special handling for the Cast target row
