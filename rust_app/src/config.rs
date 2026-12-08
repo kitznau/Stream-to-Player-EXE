@@ -39,7 +39,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub dlna_last_discovered: f64,
 
-    #[serde(default)]
+    /// Read only for backward compatibility: keep-alive playback is always
+    /// enabled, so the code no longer branches on this value.
+    #[serde(default = "default_true")]
     pub keep_alive_playback: bool,
 
     /// Folders whose video/audio files the DLNA media server shares with
@@ -63,11 +65,15 @@ impl Default for AppConfig {
             dlna_control_url: String::new(),
             dlna_friendly_name: String::new(),
             dlna_last_discovered: 0.0,
-            keep_alive_playback: false,
+            keep_alive_playback: true,
             media_folders: Vec::new(),
             media_server_uuid: String::new(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Helper deserializer to tolerate both integers, strings, and empty fields in `dlna_port`.
@@ -445,9 +451,8 @@ impl ConfigManager {
 
     /// Re-reads the configuration straight from disk, if it is there.
     ///
-    /// The settings window normally runs inside the tray instance, but the
-    /// browser also launches `--settings` as a separate process while that
-    /// instance is already up — and that second process only writes the file.
+    /// The Media library dialog normally runs inside the tray instance, but a
+    /// `--settings` process can run alongside it and only writes the file.
     /// Background workers which must react to an edit right away (the media
     /// server's folder list) read the file instead of trusting the copy this
     /// process loaded at startup.

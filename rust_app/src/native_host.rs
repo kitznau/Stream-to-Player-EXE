@@ -426,13 +426,9 @@ async fn handle_action(
                 }
             }
 
-            // The keep-alive switch lives in the settings window, which may be a
-            // different process; read the saved value so a fresh session honours
-            // it without restarting the app.
-            let keep_alive = ConfigManager::read_from_disk()
-                .map(|c| c.keep_alive_playback)
-                .unwrap_or(cfg_mgr.get().await.keep_alive_playback);
-            proxy.set_keep_alive(keep_alive).await;
+            // Keep-alive playback is always on: it holds the session alive while
+            // the TV buffers, and there is no UI switch to turn it off anymore.
+            proxy.set_keep_alive(true).await;
             proxy.new_session(url, Some(clean_headers(msg.get("browserHeaders")))).await;
             // Clear the previous cast's name. `dlnaCast` normally follows with
             // the real title; a direct file URL still gets a usable filename.

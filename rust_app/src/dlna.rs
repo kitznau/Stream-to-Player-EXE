@@ -485,7 +485,7 @@ pub async fn dlna_cast(
     if ctrl_url.is_empty() {
         return serde_json::json!({
             "success": false,
-            "error": "DLNA TV not found. Use 'Find TV' in Settings."
+            "error": "DLNA TV not found. Pick a TV from the tray menu."
         });
     }
 

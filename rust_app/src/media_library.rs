@@ -1,26 +1,27 @@
-//! Native Windows Settings Window
+//! Native Windows Media library dialog
+//!
+//! This is the only configuration surface left in the app: the folders that the
+//! built-in DLNA server shares with TVs and other control points. Cast targets
+//! and network addresses are discovered automatically, and keep-alive playback
+//! is always on, so there is nothing else to configure.
 //!
 //! Educational notes:
 //! - The Python build used Tkinter. This Rust build is a single self-contained
 //!   EXE, so the same form is drawn with native Win32 controls
-//!   (STATIC / EDIT / BUTTON) instead of shipping a GUI toolkit.
+//!   (STATIC / LISTBOX / BUTTON) instead of shipping a GUI toolkit.
 //! - Layout is authored in 96-DPI logical units and scaled by the monitor DPI,
 //!   so nothing gets clipped on 125 % / 150 % displays.
 //! - `AdjustWindowRectEx` converts the desired *client* area into the outer
 //!   window size, which is what made the old fixed-size window hide buttons
 //!   behind the title bar.
-//! - The window chrome (header, cards, separator) is painted in `WM_PAINT`;
-//!   native GROUPBOX controls cannot be themed and looked dated.
+//! - The window chrome (cards, separator) is painted in `WM_PAINT`; native
+//!   GROUPBOX controls cannot be themed and looked dated.
 //! - Buttons are owner-drawn (`BS_OWNERDRAW` + `WM_DRAWITEM`) so they get
-//!   rounded corners, an accent "Save" and hover feedback without pulling in a
+//!   rounded corners, an accent "Close" and hover feedback without pulling in a
 //!   UI toolkit. `SetWindowSubclass` supplies the mouse-leave notification that
 //!   plain buttons do not send.
-//! - Composition follows the usual Windows dialog rules: secondary utilities
-//!   on the left, dismiss + primary action on the right, primary right-most.
-//! - `IsDialogMessageW` adds normal dialog behaviour: Tab moves between fields
-//!   and Enter activates Save.
-//! - "Find TV" runs SSDP discovery on a worker thread so the window stays
-//!   responsive, then updates the fields and the status line.
+//! - Changes apply as soon as a folder is added or removed, so the dialog has
+//!   no Save button: it only has a dismiss action.
 
 use crate::config::ConfigManager;
 use std::ffi::OsStr;
@@ -33,24 +34,18 @@ static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static DPI: AtomicU32 = AtomicU32::new(96);
 static HOVER_ID: AtomicI32 = AtomicI32::new(0);
-static SETTINGS_CFG: LazyLock<Mutex<Option<ConfigManager>>> = LazyLock::new(|| Mutex::new(None));
+static LIBRARY_CFG: LazyLock<Mutex<Option<ConfigManager>>> = LazyLock::new(|| Mutex::new(None));
 static FONTS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static BRUSH_WHITE: AtomicIsize = AtomicIsize::new(0);
 static BRUSH_BODY: AtomicIsize = AtomicIsize::new(0);
-static KEEP_ALIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 static MEDIA_LIST_HWND: AtomicIsize = AtomicIsize::new(0);
 static MEDIA_EMPTY_HWND: AtomicIsize = AtomicIsize::new(0);
 static MEDIA_ADD_HWND: AtomicIsize = AtomicIsize::new(0);
 static MEDIA_REMOVE_HWND: AtomicIsize = AtomicIsize::new(0);
-/// Height of the painted list frame and of the whole media card, in logical
-/// units. Both follow the folder count so the card never shows a mostly empty
-/// box for a short list.
+/// Height of the painted list frame in logical units. The card keeps a stable
+/// size; folders beyond the visible rows scroll instead of growing it.
 static MEDIA_LIST_FRAME_H: AtomicI32 = AtomicI32::new(218);
 static MEDIA_SERVER_ONLINE: AtomicBool = AtomicBool::new(false);
-static KEEP_ALIVE_ON: AtomicBool = AtomicBool::new(false);
-static WINDOW_ICON_BIG: AtomicIsize = AtomicIsize::new(0);
-/// Header-band icon, extracted at the exact size it is drawn at (see
-/// `apply_window_chrome`) so it never gets bitmap-stretched.
 static FONT_HEADING: AtomicIsize = AtomicIsize::new(0);
 static FONT_BODY: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
@@ -63,17 +58,13 @@ static WINDOW_ICONS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(V
 const MEDIA_PORTS: std::ops::RangeInclusive<u16> = 8200..=8209;
 
 const ID_STATUS: i32 = 103;
-const ID_SEC_PLAY: i32 = 14;
 const ID_SEC_MEDIA: i32 = 15;
 const ID_HINT_MEDIA: i32 = 16;
 const ID_MEDIA_EMPTY: i32 = 18;
-const ID_SAVE: i32 = 200;
-const ID_REGISTER: i32 = 203;
-const ID_AUTOSTART: i32 = 205;
+const ID_CLOSE: i32 = 200;
 const ID_MEDIA_FOLDERS: i32 = 206;
 const ID_ADD_FOLDER: i32 = 207;
 const ID_REMOVE_FOLDER: i32 = 208;
-const ID_KEEP_ALIVE: i32 = 210;
 
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
@@ -110,8 +101,6 @@ const WM_CTLCOLORLISTBOX: u32 = 0x0132;
 const WM_MEASUREITEM: u32 = 0x002C;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_LBUTTONUP: u32 = 0x0202;
-const WM_KEYUP: u32 = 0x0101;
 const WM_ERASEBKGND: u32 = 0x0014;
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_GETTEXT: u32 = 0x0189;
@@ -131,19 +120,10 @@ const SW_RESTORE: i32 = 9;
 const SW_HIDE: i32 = 0;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
-const MB_ICONERROR: u32 = 0x00000010;
-const MB_OK: u32 = 0x00000000;
 const TRANSPARENT: i32 = 1;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
 const NULL_PEN: i32 = 8;
-const BI_RGB: u32 = 0;
-const DIB_RGB_COLORS: u32 = 0;
-const HALFTONE: i32 = 4;
-const SRCCOPY: u32 = 0x00CC0020;
-/// Supersampling factor for the owner-drawn switch: GDI cannot antialias, so
-/// the pill is rendered at this multiple and downscaled with HALFTONE.
-const TOGGLE_SS: i32 = 4;
 
 const WS_EX_COMPOSITED: u32 = 0x02000000;
 
@@ -185,7 +165,6 @@ const C_OK: u32 = 0x004AA316; // #16A34A
 const C_OK_SOFT: u32 = 0x00EFF8E9; // #E9F8EF — running pill
 const C_OK_BORDER: u32 = 0x00D9EBCD; // #CDEBD9
 const C_OFF_SOFT: u32 = 0x00F6F4F3; // #F3F4F6 — idle pill
-const C_TRACK_OFF: u32 = 0x00E1D5CB; // #CBD5E1 — switch track off
 const C_DANGER: u32 = 0x002626DC; // #DC2626
 
 // Win 11 Explorer folder, sampled from the system SIID_FOLDER icon.
@@ -208,22 +187,18 @@ const MEDIA_IN_W: i32 = CARD_W - CARD_PAD * 2; // 688
 const MEDIA_Y: i32 = 20;
 const MEDIA_H: i32 = 350;
 
-const PLAY_Y: i32 = MEDIA_Y + MEDIA_H + 12; // 382
-const PLAY_H: i32 = 96;
-
-const FOOTER_LINE_Y: i32 = PLAY_Y + PLAY_H + 16; // 494
-const BTN_Y: i32 = FOOTER_LINE_Y + 10; // 504
+const FOOTER_LINE_Y: i32 = MEDIA_Y + MEDIA_H + 16; // 386
+const BTN_Y: i32 = FOOTER_LINE_Y + 10; // 396
 const BTN_H: i32 = 40;
-// Once Register is hidden, Startup slides here so the two remaining footer
-// buttons stay an 8 px-tight, right-aligned cluster (Save starts at 612).
-const AUTOSTART_REGISTERED_X: i32 = 472;
 
 // Client height: the last button plus the same breathing room as the top.
-const CLIENT_H: i32 = BTN_Y + BTN_H + 20; // 564
+const CLIENT_H: i32 = BTN_Y + BTN_H + 20; // 456
 
 const MEDIA_LIST_Y: i32 = MEDIA_Y + 64; // 84
 const MEDIA_ROW_H: i32 = 40;
 const MEDIA_BTN_H: i32 = 36;
+/// Rows fully visible in the list frame: `(218 - 16) / 40`.
+const MEDIA_VISIBLE_ROWS: i32 = 5;
 
 #[repr(C)]
 struct POINT {
@@ -291,28 +266,6 @@ struct TRACKMOUSEEVENT {
 }
 
 #[repr(C)]
-#[allow(non_snake_case)]
-struct BITMAPINFOHEADER {
-    biSize: u32,
-    biWidth: i32,
-    biHeight: i32,
-    biPlanes: u16,
-    biBitCount: u16,
-    biCompression: u32,
-    biSizeImage: u32,
-    biXPelsPerMeter: i32,
-    biYPelsPerMeter: i32,
-    biClrUsed: u32,
-    biClrImportant: u32,
-}
-
-#[repr(C)]
-struct BITMAPINFO {
-    bmi_header: BITMAPINFOHEADER,
-    bmi_colors: [u32; 1],
-}
-
-#[repr(C)]
 struct WNDCLASSEXW {
     cb_size: u32,
     style: u32,
@@ -352,14 +305,12 @@ extern "system" {
     fn TranslateMessage(lpMsg: *const MSG) -> i32;
     fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     fn PostQuitMessage(nExitCode: i32);
-    fn SetWindowTextW(hWnd: isize, lpString: *const u16) -> i32;
     fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;
     fn GetDlgItem(hDlg: isize, nIDDlgItem: i32) -> isize;
     fn GetDlgCtrlID(hWnd: isize) -> i32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn GetDpiForSystem() -> u32;
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
-    fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;    fn UpdateWindow(hWnd: isize) -> i32;
@@ -434,30 +385,6 @@ extern "system" {
     fn Ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
     fn GetStockObject(index: i32) -> isize;
     fn DeleteObject(ho: isize) -> i32;
-    fn CreateCompatibleDC(hdc: isize) -> isize;
-    fn DeleteDC(hdc: isize) -> i32;
-    fn CreateDIBSection(
-        hdc: isize,
-        pbmi: *const BITMAPINFO,
-        usage: u32,
-        ppv_bits: *mut *mut std::ffi::c_void,
-        h_section: isize,
-        offset: u32,
-    ) -> isize;
-    fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
-    fn StretchBlt(
-        hdc_dest: isize,
-        x_dest: i32,
-        y_dest: i32,
-        w_dest: i32,
-        h_dest: i32,
-        hdc_src: isize,
-        x_src: i32,
-        y_src: i32,
-        w_src: i32,
-        h_src: i32,
-        rop: u32,
-    ) -> i32;
     fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *const u8;
     fn SHGetPathFromIDListW(pidl: *const u8, buffer: *mut u16) -> i32;
     fn CoTaskMemFree(ptr: *const u8);
@@ -528,10 +455,10 @@ unsafe fn to_wide_null(s: &str) -> Vec<u16> {
 
 /// True when something accepts connections on one of the media-server ports.
 ///
-/// The settings window can run in its own short-lived process, so it cannot
-/// read the server state directly; a loopback connect is a cheap, truthful
-/// probe. Closed loopback ports fail immediately, so the 80 ms budget is only
-/// paid on the port that is actually listening.
+/// The Media library dialog can run in its own short-lived process, so it
+/// cannot read the server state directly; a loopback connect is a cheap,
+/// truthful probe. Closed loopback ports fail immediately, so the 80 ms budget
+/// is only paid on the port that is actually listening.
 fn media_server_running() -> bool {
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -552,7 +479,6 @@ unsafe fn apply_window_chrome(hwnd: isize) {
         if ExtractIconExW(path.as_ptr(), 0, &mut large, &mut small, 1) > 0 {
             if large != 0 {
                 SendMessageW(hwnd, WM_SETICON, ICON_BIG, large);
-                WINDOW_ICON_BIG.store(large, Ordering::SeqCst);
                 WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).push(large);
             }
             if small != 0 {
@@ -625,7 +551,11 @@ unsafe fn layout_media_area(hwnd: isize) {
     // Past six folders the list needs a scrollbar; that is a style change, so
     // it only happens when the threshold is actually crossed.
     if list != 0 {
-        let want = if count > 6 { WS_VSCROLL as isize } else { 0 };
+        let want = if count > MEDIA_VISIBLE_ROWS {
+            WS_VSCROLL as isize
+        } else {
+            0
+        };
         let style = GetWindowLongPtrW(list, GWL_STYLE);
         if (style & WS_VSCROLL as isize) != want {
             let new_style = if want != 0 {
@@ -684,7 +614,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("settings runtime")
+        .expect("media library runtime")
         .block_on(future)
 }
 
@@ -802,42 +732,13 @@ unsafe extern "system" fn button_subclass(
             HOVER_ID.store(0, Ordering::SeqCst);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
-        WM_LBUTTONUP => {
-            if GetDlgCtrlID(hwnd) == ID_KEEP_ALIVE {
-                let now = !KEEP_ALIVE_ON.load(Ordering::SeqCst);
-                KEEP_ALIVE_ON.store(now, Ordering::SeqCst);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-        }
-        WM_KEYUP => {
-            if GetDlgCtrlID(hwnd) == ID_KEEP_ALIVE && w_param == 0x20 {
-                let now = !KEEP_ALIVE_ON.load(Ordering::SeqCst);
-                KEEP_ALIVE_ON.store(now, Ordering::SeqCst);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-        }
         _ => {}
     }
     DefSubclassProc(hwnd, msg, w_param, l_param)
 }
 
-unsafe fn set_text(hwnd: isize, value: &str) {
-    if hwnd != 0 {
-        let wide = to_wide(value);
-        SetWindowTextW(hwnd, wide.as_ptr());
-    }
-}
-
-fn message_box(hwnd: isize, text: &str, caption: &str) {
-    let text_w = to_wide(text);
-    let caption_w = to_wide(caption);
-    unsafe {
-        MessageBoxW(hwnd, text_w.as_ptr(), caption_w.as_ptr(), MB_OK | MB_ICONERROR);
-    }
-}
-
-/// Opens (or focuses) the settings window on its own thread.
-pub fn open_settings(cfg: ConfigManager) {
+/// Opens (or focuses) the Media library dialog on its own thread.
+pub fn open_media_library(cfg: ConfigManager) {
     if WINDOW_OPEN.load(Ordering::SeqCst) {
         // Already on screen — just bring it to the front.
         unsafe {
@@ -849,7 +750,7 @@ pub fn open_settings(cfg: ConfigManager) {
     // the window while the tray lives in another process. Focus that window
     // instead of opening a duplicate copy.
     unsafe {
-        let class = to_wide("StreamToPlayerSettings");
+        let class = to_wide("StreamToPlayerMediaLibrary");
         let existing = FindWindowW(class.as_ptr(), std::ptr::null());
         if existing != 0 {
             ShowWindow(existing, SW_RESTORE);
@@ -857,18 +758,17 @@ pub fn open_settings(cfg: ConfigManager) {
             return;
         }
     }
-    std::thread::spawn(move || run_settings_window(cfg));
+    std::thread::spawn(move || run_media_library_window(cfg));
 }
 
-/// Runs the settings window on the calling thread and blocks until it closes.
-pub fn run_settings_window(cfg: ConfigManager) {
+/// Runs the Media library dialog on the calling thread and blocks until it closes.
+pub fn run_media_library_window(cfg: ConfigManager) {
     if WINDOW_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
-    *SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+    *LIBRARY_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
 
     let snapshot = block_on(cfg.get());
-    crate::dlna::seed_device_cache(&snapshot);
     unsafe {
         run_window(snapshot);
     }
@@ -894,11 +794,7 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
         return;
     }
     let id = dis.ctl_id as i32;
-    if id == ID_KEEP_ALIVE {
-        draw_toggle(dis);
-        return;
-    }
-    let primary = id == ID_SAVE;
+    let primary = id == ID_CLOSE;
     let pressed = dis.item_state & ODS_SELECTED != 0;
     let hover = HOVER_ID.load(Ordering::SeqCst) == id;
     let disabled = dis.item_state & ODS_DISABLED != 0;
@@ -999,159 +895,6 @@ unsafe fn hline(hdc: isize, x1: i32, x2: i32, y: i32, color: u32) {
     };
     FillRect(hdc, &rc, brush);
     DeleteObject(brush);
-}
-
-/// Paints the pill and knob directly into `hdc` (no antialiasing).
-///
-/// Only used as a fallback when the supersampling surface cannot be created.
-unsafe fn draw_toggle_direct(
-    hdc: isize,
-    r: &RECT,
-    track: u32,
-    knob_color: u32,
-    margin: i32,
-    on: bool,
-) {
-    let height = r.bottom - r.top;
-    let radius = height.max(1);
-    let brush = CreateSolidBrush(track);
-    let pen = CreatePen(PS_SOLID, 1, track);
-    let old_brush = SelectObject(hdc, brush);
-    let old_pen = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(brush);
-    DeleteObject(pen);
-
-    let d = height - margin * 2;
-    if d > 0 {
-        let kx = if on { r.right - margin - d } else { r.left + margin };
-        let ky = r.top + margin;
-        let knob = CreateSolidBrush(knob_color);
-        let pen = CreatePen(PS_SOLID, 1, knob_color);
-        let old_brush = SelectObject(hdc, knob);
-        let old_pen = SelectObject(hdc, pen);
-        Ellipse(hdc, kx, ky, kx + d, ky + d);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(knob);
-        DeleteObject(pen);
-    }
-}
-
-/// Custom on/off switch drawn in the place of the old checkbox.
-unsafe fn draw_toggle(dis: &DRAWITEMSTRUCT) {
-    let hdc = dis.hdc;
-    let r = &dis.rc_item;
-    let on = KEEP_ALIVE_ON.load(Ordering::SeqCst);
-    let enabled = dis.item_state & ODS_DISABLED == 0;
-
-    let w = r.right - r.left;
-    let h = r.bottom - r.top;
-    if w <= 0 || h <= 0 {
-        return;
-    }
-
-    let track = if !enabled {
-        C_OFF_SOFT
-    } else if on {
-        C_ACCENT
-    } else {
-        C_TRACK_OFF
-    };
-    let knob_color = if enabled { C_WHITE } else { C_BTN_BORDER };
-    let margin = scale(3);
-
-    // GDI's RoundRect/Ellipse produce hard, staircase edges at the 24 px
-    // control size. Render the switch into a 4x top-down DIB and downscale it
-    // with HALFTONE so the pill and the knob get proper antialiasing.
-    let ss = TOGGLE_SS;
-    let sw = w * ss;
-    let sh = h * ss;
-    let bmi = BITMAPINFO {
-        bmi_header: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: sw,
-            biHeight: -sh, // top-down: row 0 is the top of the surface
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmi_colors: [0],
-    };
-
-    let mem = CreateCompatibleDC(hdc);
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let dib = if mem != 0 {
-        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0)
-    } else {
-        0
-    };
-
-    if mem == 0 || dib == 0 {
-        if mem != 0 {
-            DeleteDC(mem);
-        }
-        draw_toggle_direct(hdc, r, track, knob_color, margin, on);
-        return;
-    }
-
-    let old_bitmap = SelectObject(mem, dib);
-
-    // The owner-draw button never gets a system face, so the whole surface is
-    // primed with the card colour; that also gives the downscale clean pixels
-    // around the rounded ends.
-    let area = RECT {
-        left: 0,
-        top: 0,
-        right: sw,
-        bottom: sh,
-    };
-    let backdrop = CreateSolidBrush(C_CARD);
-    FillRect(mem, &area, backdrop);
-    DeleteObject(backdrop);
-
-    let null_pen = GetStockObject(NULL_PEN);
-
-    // A true pill: the corner ellipse is as tall as the track, so its radius
-    // is exactly half the height and the ends are semicircles.
-    let brush = CreateSolidBrush(track);
-    let old_brush = SelectObject(mem, brush);
-    let old_pen = SelectObject(mem, null_pen);
-    RoundRect(mem, 0, 0, sw, sh, sh, sh);
-    SelectObject(mem, old_brush);
-    SelectObject(mem, old_pen);
-    DeleteObject(brush);
-
-    let m = margin * ss;
-    let d = sh - m * 2;
-    if d > 0 {
-        // Concentric with the pill's end cap: the ring stays the same width
-        // all the way around the knob.
-        let kx = if on { sw - m - d } else { m };
-        let ky = m;
-        let knob = CreateSolidBrush(knob_color);
-        let old_brush = SelectObject(mem, knob);
-        let old_pen = SelectObject(mem, null_pen);
-        Ellipse(mem, kx, ky, kx + d, ky + d);
-        SelectObject(mem, old_brush);
-        SelectObject(mem, old_pen);
-        DeleteObject(knob);
-    }
-
-    let old_mode = SetStretchBltMode(hdc, HALFTONE);
-    StretchBlt(hdc, r.left, r.top, w, h, mem, 0, 0, sw, sh, SRCCOPY);
-    SetStretchBltMode(hdc, old_mode);
-
-    SelectObject(mem, old_bitmap);
-    DeleteObject(dib);
-    DeleteDC(mem);
 }
 
 /// Owner-draw row for the shared-folder list: soft folder tile + path.
@@ -1297,13 +1040,13 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     BRUSH_WHITE.store(CreateSolidBrush(C_WHITE), Ordering::SeqCst);
     BRUSH_BODY.store(CreateSolidBrush(C_BODY), Ordering::SeqCst);
 
-    let class_name = to_wide("StreamToPlayerSettings");
+    let class_name = to_wide("StreamToPlayerMediaLibrary");
     let h_instance = GetModuleHandleW(std::ptr::null());
 
     let wnd_class = WNDCLASSEXW {
         cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
-        lpfn_wnd_proc: settings_window_proc,
+        lpfn_wnd_proc: media_library_window_proc,
         cb_cls_extra: 0,
         cb_wnd_extra: 0,
         h_instance,
@@ -1334,7 +1077,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     let x = ((screen_w - win_w) / 2).max(0);
     let y = ((screen_h - win_h) / 2).max(0);
 
-    let title = to_wide("Stream to Player - Settings");
+    let title = to_wide("Stream to Player - Media library");
     let hwnd = CreateWindowExW(
         WS_EX_COMPOSITED,
         class_name.as_ptr(),
@@ -1371,7 +1114,6 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     BRUSH_SELECTED.store(CreateSolidBrush(C_SELECTED), Ordering::SeqCst);
 
     let s = scale;
-    KEEP_ALIVE_ON.store(cfg.keep_alive_playback, Ordering::SeqCst);
 
     // ── Media library card ────────────────────────────────────────────────
     control(hwnd, "STATIC", "Media library", ID_SEC_MEDIA,
@@ -1384,7 +1126,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     MEDIA_SERVER_ONLINE.store(online, Ordering::SeqCst);
 
     let mut list_style = LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED;
-    if cfg.media_folders.len() > 6 {
+    if cfg.media_folders.len() as i32 > MEDIA_VISIBLE_ROWS {
         list_style |= WS_VSCROLL;
     }
     let (list_frame_h, btn_top) = media_geometry();
@@ -1409,17 +1151,6 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     MEDIA_ADD_HWND.store(add_btn, Ordering::SeqCst);
     MEDIA_REMOVE_HWND.store(remove_btn, Ordering::SeqCst);
 
-    // ── Playback card ─────────────────────────────────────────────────────
-    control(hwnd, "STATIC", "Playback", ID_SEC_PLAY,
-        s(MEDIA_IN_X), s(PLAY_Y + 16), s(200), s(20), SS_LEFT, font_heading);
-    control(hwnd, "STATIC", "Keep-alive playback", 0,
-        s(MEDIA_IN_X), s(PLAY_Y + 46), s(280), s(20), SS_LEFT, font);
-    control(hwnd, "STATIC", "Ping the playlist every 15 s to hold the session.", 0,
-        s(MEDIA_IN_X), s(PLAY_Y + 68), s(400), s(16), SS_LEFT, font_small);
-    let keep_alive_box = button(hwnd, "", ID_KEEP_ALIVE,
-        s(MEDIA_IN_X + MEDIA_IN_W - 44), s(PLAY_Y + 44), s(44), s(24), font);
-    KEEP_ALIVE_HWND.store(keep_alive_box, Ordering::SeqCst);
-
     for folder in &cfg.media_folders {
         SendMessageW(listbox, LB_ADDSTRING, 0, to_wide_null(folder).as_ptr() as isize);
     }
@@ -1428,26 +1159,12 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     refresh_media_empty();
     EnableWindow(remove_btn, 0);
 
-    // ── Footer: global status + primary action ────────────────────────────
-    // Single-line with an ellipsis: long messages ("Firefox registered:
-    // C:\...") used to wrap, and the second line was clipped away — which is
-    // what made the status line look glitched.
-    control(hwnd, "STATIC", "", ID_STATUS,
+    // ── Footer: hint + dismiss ────────────────────────────────────────────
+    // Folder changes are written to the config immediately, so there is
+    // nothing to save; the only footer action is closing the dialog.
+    control(hwnd, "STATIC", "Changes apply immediately.", ID_STATUS,
         s(PAGE_PAD), s(BTN_Y + 10), s(330), s(20), SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, font_small);
-
-    let autostart_label = if crate::firefox::is_autostart_enabled() {
-        "Startup: ON"
-    } else {
-        "Startup: OFF"
-    };
-    button(hwnd, autostart_label, ID_AUTOSTART, s(360), s(BTN_Y), s(132), s(BTN_H), font);
-    button(hwnd, "Register", ID_REGISTER, s(500), s(BTN_Y), s(104), s(BTN_H), font);
-    button(hwnd, "Save changes", ID_SAVE, s(612), s(BTN_Y), s(128), s(BTN_H), font_semibold);
-    // Registering the native host is a one-shot task: once it has happened
-    // the button only clutters the footer, so hide it right away.
-    if cfg.firefox_registered {
-        mark_registered_footer(hwnd);
-    }
+    button(hwnd, "Close", ID_CLOSE, s(612), s(BTN_Y), s(128), s(BTN_H), font_semibold);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -1466,7 +1183,7 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     }
 }
 
-unsafe extern "system" fn settings_window_proc(
+unsafe extern "system" fn media_library_window_proc(
     hwnd: isize,
     msg: u32,
     w_param: usize,
@@ -1489,23 +1206,13 @@ unsafe extern "system" fn settings_window_proc(
             FillRect(hdc, &rc, BRUSH_BODY.load(Ordering::SeqCst));
             SetBkMode(hdc, TRANSPARENT);
 
-            // Cards.
+            // Card.
             card(
                 hdc,
                 scale(PAGE_PAD),
                 scale(MEDIA_Y),
                 scale(PAGE_PAD + CARD_W),
                 scale(MEDIA_Y + MEDIA_H),
-                14,
-                C_CARD,
-                C_BORDER,
-            );
-            card(
-                hdc,
-                scale(PAGE_PAD),
-                scale(PLAY_Y),
-                scale(PAGE_PAD + CARD_W),
-                scale(PLAY_Y + PLAY_H),
                 14,
                 C_CARD,
                 C_BORDER,
@@ -1635,31 +1342,13 @@ unsafe extern "system" fn settings_window_proc(
             }
 
             match id {
-                ID_SAVE | IDOK => save_settings(hwnd),
-                ID_REGISTER => register(hwnd),
-                ID_AUTOSTART => {
-                    let enabled = crate::firefox::is_autostart_enabled();
-                    match crate::firefox::set_autostart(!enabled) {
-                        Ok(()) => {
-                            let new_state = !enabled;
-                            let btn_text = if new_state { "Startup: ON" } else { "Startup: OFF" };
-                            set_text(GetDlgItem(hwnd, ID_AUTOSTART), btn_text);
-                            let status = if new_state {
-                                "Windows autostart enabled"
-                            } else {
-                                "Windows autostart disabled"
-                            };
-                            set_text(GetDlgItem(hwnd, ID_STATUS), status);
-                        }
-                        Err(e) => {
-                            message_box(hwnd, &format!("Autostart error: {}", e), "Autostart Error");
-                        }
-                    }
+                ID_CLOSE | IDOK | IDCANCEL => {
+                    DestroyWindow(hwnd);
                 }
                 ID_ADD_FOLDER => {
                     // Open folder selection dialog
                     let cfg_copy = {
-                        let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
+                        let cfg = LIBRARY_CFG.lock().unwrap_or_else(|e| e.into_inner());
                         cfg.as_ref().map(|c| block_on(c.get())).unwrap_or_default()
                     };
                     
@@ -1684,7 +1373,7 @@ unsafe extern "system" fn settings_window_proc(
                             // Add to listbox
                             SendMessageW(list_box, LB_ADDSTRING, 0, to_wide_null(&folder_path).as_ptr() as isize);
                             // Add to config
-                            let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
+                            let cfg = LIBRARY_CFG.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(cfg) = &*cfg {
                                 let mut updated_folders = cfg_copy.media_folders.clone();
                                 updated_folders.push(folder_path.clone());
@@ -1705,7 +1394,7 @@ unsafe extern "system" fn settings_window_proc(
                         // Remove from listbox
                         SendMessageW(list_box, LB_DELETESTRING, selected as usize, 0);
                         // Remove from config
-                        let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner());
+                        let cfg = LIBRARY_CFG.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(cfg) = &*cfg {
                             let cfg_copy = block_on(cfg.get());
                             if selected < cfg_copy.media_folders.len() as isize {
@@ -1726,9 +1415,6 @@ unsafe extern "system" fn settings_window_proc(
                     refresh_media_empty();
                     layout_media_area(hwnd);
                 }
-                IDCANCEL => {
-                    DestroyWindow(hwnd);
-                }
                 _ => {}
             }
             0
@@ -1748,7 +1434,7 @@ unsafe extern "system" fn settings_window_proc(
                 ID_HINT_MEDIA | ID_MEDIA_EMPTY | ID_STATUS => {
                     SetTextColor(hdc, C_MUTED)
                 }
-                ID_SEC_PLAY | ID_SEC_MEDIA => SetTextColor(hdc, C_TEXT),
+                ID_SEC_MEDIA => SetTextColor(hdc, C_TEXT),
                 _ => SetTextColor(hdc, C_LABEL),
             };
             // Status sits on the page background; everything else sits on white.
@@ -1769,12 +1455,10 @@ unsafe extern "system" fn settings_window_proc(
             MEDIA_EMPTY_HWND.store(0, Ordering::SeqCst);
             MEDIA_ADD_HWND.store(0, Ordering::SeqCst);
             MEDIA_REMOVE_HWND.store(0, Ordering::SeqCst);
-            KEEP_ALIVE_HWND.store(0, Ordering::SeqCst);
-            WINDOW_ICON_BIG.store(0, Ordering::SeqCst);
             FONT_HEADING.store(0, Ordering::SeqCst);
             FONT_BODY.store(0, Ordering::SeqCst);
             FONT_SMALL.store(0, Ordering::SeqCst);
-            *SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *LIBRARY_CFG.lock().unwrap_or_else(|e| e.into_inner()) = None;
             for icon in WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 DestroyIcon(icon);
             }
@@ -1799,60 +1483,4 @@ unsafe extern "system" fn settings_window_proc(
     }
 }
 
-/// Hides the Register button (its job is done) and slides Startup next to
-/// Save so the footer keeps its tight right-aligned cluster.
-unsafe fn mark_registered_footer(hwnd: isize) {
-    let register = GetDlgItem(hwnd, ID_REGISTER);
-    if register != 0 {
-        ShowWindow(register, SW_HIDE);
-    }
-    let autostart = GetDlgItem(hwnd, ID_AUTOSTART);
-    if autostart != 0 {
-        SetWindowPos(
-            autostart,
-            0,
-            scale(AUTOSTART_REGISTERED_X),
-            scale(BTN_Y),
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER,
-        );
-    }
-}
 
-unsafe fn register(hwnd: isize) {
-    match crate::firefox::register_native_host() {
-        Ok(path) => {
-            if let Some(cfg) = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                let _ = block_on(cfg.update(|c| c.firefox_registered = true));
-            }
-            set_text(
-                GetDlgItem(hwnd, ID_STATUS),
-                &format!("Firefox registered: {}", path.display()),
-            );
-            mark_registered_footer(hwnd);
-        }
-        Err(e) => set_text(
-            GetDlgItem(hwnd, ID_STATUS),
-            &format!("Registration failed: {}", e),
-        ),
-    }
-}
-
-unsafe fn save_settings(hwnd: isize) {
-    let cfg = SETTINGS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(cfg) = cfg else {
-        return;
-    };
-    let keep_alive = KEEP_ALIVE_ON.load(Ordering::SeqCst);
-    match block_on(cfg.update(|c| {
-        c.keep_alive_playback = keep_alive;
-    })) {
-        Ok(_) => {
-            set_text(GetDlgItem(hwnd, ID_STATUS), "Saved");
-            // Close window after successful save
-            DestroyWindow(hwnd);
-        }
-        Err(e) => message_box(hwnd, &format!("Save error: {}", e), "Save error"),
-    }
-}

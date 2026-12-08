@@ -18,7 +18,6 @@ pub const WM_TRAY_ICON: u32 = 0x8000 + 1; // WM_APP + 1
 pub const ID_TRAY_APP_TITLE: usize = 1001;
 pub const ID_TRAY_REGISTER: usize = 1002;
 pub const ID_TRAY_QUIT: usize = 1003;
-pub const ID_TRAY_SETTINGS: usize = 1004;
 pub const ID_TRAY_PLAYER: usize = 1005;
 pub const ID_TRAY_PROXY: usize = 1006;
 pub const ID_TRAY_AUTOSTART: usize = 1007;
@@ -66,7 +65,7 @@ const MENU_ACTION_H: i32 = 32;
 const MENU_SEP_H: i32 = 7;
 const MENU_BOTTOM_PAD: i32 = 4;
 
-// Palette (COLORREF = 0x00BBGGRR), matching the settings window.
+// Palette (COLORREF = 0x00BBGGRR), matching the Media library dialog.
 const C_WHITE: u32 = 0x00FFFFFF;
 const C_TEXT: u32 = 0x00271811; // #111827
 const C_MUTED: u32 = 0x0080726B; // #6B7280
@@ -662,7 +661,6 @@ unsafe fn draw_status_dot(hdc: isize, cx: i32, cy: i32, dot: DotKind) {
 
 unsafe fn draw_action_icon(hdc: isize, id: usize, x: i32, y: i32, size: i32, color: u32) {
     match id {
-        ID_TRAY_SETTINGS => draw_glyph(hdc, '\u{E713}', x, y, size, color),
         ID_TRAY_REGISTER => draw_glyph(hdc, '\u{E774}', x, y, size, color),
         ID_TRAY_QUIT => draw_glyph(hdc, '\u{E7E8}', x, y, size, color),
         id if (ID_TRAY_TV_BASE..ID_TRAY_TV_BASE + ID_TRAY_TV_MAX).contains(&id) => {
@@ -916,7 +914,21 @@ unsafe fn draw_menu_row(dis: &DRAWITEMSTRUCT) {
     fill_rect(dis.hdc, &dis.rc_item, C_WHITE);
     match row.kind {
         RowKind::Header => draw_menu_header(dis.hdc, &dis.rc_item),
-        RowKind::Status => draw_menu_status(dis.hdc, &dis.rc_item, row),
+        RowKind::Status => {
+            // Status rows are normally inert, but "Media server" is clickable
+            // (it opens the Media library), so it needs the same hover wash as
+            // the action rows to advertise that.
+            if row.id == ID_TRAY_DLNA && dis.item_state & ODS_SELECTED != 0 {
+                let (l, t, r, b) = (
+                    dis.rc_item.left + scale(6),
+                    dis.rc_item.top + scale(2),
+                    dis.rc_item.right - scale(6),
+                    dis.rc_item.bottom - scale(2),
+                );
+                round_rect_fill(dis.hdc, l, t, r, b, scale(7), C_ACCENT_SOFT);
+            }
+            draw_menu_status(dis.hdc, &dis.rc_item, row)
+        }
         RowKind::Action => {
             let selected = dis.item_state & ODS_SELECTED != 0;
             // Special handling for the Cast target row
@@ -1194,14 +1206,6 @@ fn build_menu_rows() -> Vec<MenuRow> {
         dot: DotKind::Idle,
         checked: false,
     });
-    rows.push(MenuRow {
-        kind: RowKind::Action,
-        id: ID_TRAY_SETTINGS,
-        label: "Settings...".to_string(),
-        detail: String::new(),
-        dot: DotKind::Idle,
-        checked: false,
-    });
     if !registered {
         rows.push(MenuRow {
             kind: RowKind::Action,
@@ -1211,15 +1215,15 @@ fn build_menu_rows() -> Vec<MenuRow> {
             dot: DotKind::Idle,
             checked: false,
         });
+        rows.push(MenuRow {
+            kind: RowKind::Separator,
+            id: 0,
+            label: String::new(),
+            detail: String::new(),
+            dot: DotKind::Idle,
+            checked: false,
+        });
     }
-    rows.push(MenuRow {
-        kind: RowKind::Separator,
-        id: 0,
-        label: String::new(),
-        detail: String::new(),
-        dot: DotKind::Idle,
-        checked: false,
-    });
     rows.push(MenuRow {
         kind: RowKind::Action,
         id: ID_TRAY_QUIT,
@@ -1269,7 +1273,9 @@ unsafe fn build_tray_menu() -> (isize, isize, isize) {
 
     for (index, row) in rows.iter().enumerate() {
         let mut flags = MF_OWNERDRAW;
-        if row.kind != RowKind::Action {
+        // Status rows are informational; the media server row is the one
+        // exception because a click opens the Media library dialog.
+        if row.kind != RowKind::Action && row.id != ID_TRAY_DLNA {
             flags |= MF_DISABLED;
         }
         if row.checked {
@@ -1468,7 +1474,7 @@ unsafe extern "system" fn confirm_callback(
 ) -> i32 {
     if msg == TDN_CREATED {
         // The task dialog reuses the main icon for its title bar; swap in the
-        // application icon so the caption matches the settings window.
+        // application icon so the caption matches the Media library dialog.
         let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16);
         if icon != 0 {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
@@ -1575,7 +1581,7 @@ unsafe extern "system" fn tray_window_proc(
             // A left double-click is the usual shortcut to the main window.
             if event == WM_LBUTTONDBLCLK {
                 if let Some(cfg) = CONFIG.get() {
-                    crate::settings::open_settings(cfg.clone());
+                    crate::media_library::open_media_library(cfg.clone());
                 }
                 return 0;
             }
@@ -1605,9 +1611,11 @@ unsafe extern "system" fn tray_window_proc(
         }
         WM_COMMAND => {
             let cmd_id = w_param & 0xFFFF;
-            if cmd_id == ID_TRAY_SETTINGS {
+            if cmd_id == ID_TRAY_DLNA {
+                // "Media server" is clickable and opens the shared-folder
+                // library; everything else on that row is live status.
                 if let Some(cfg) = CONFIG.get() {
-                    crate::settings::open_settings(cfg.clone());
+                    crate::media_library::open_media_library(cfg.clone());
                 }
             } else if cmd_id == ID_TRAY_AUTOSTART {
                 let enabled = crate::firefox::is_autostart_enabled();

@@ -88,7 +88,7 @@ struct Node {
 
 struct Index {
     /// Folder list the catalogue was built from — compared on every Browse so
-    /// an edit from the settings window takes effect without a restart.
+    /// an edit from the Media library dialog takes effect without a restart.
     folders: Vec<String>,
     built: Instant,
     by_id: HashMap<String, Arc<Node>>,
@@ -796,9 +796,9 @@ async fn load_index(state: &State) -> Arc<Index> {
     built
 }
 
-/// Folder list straight from disk: the settings window may have been opened by
-/// a second process (`--settings` while the tray instance is running), and
-/// that process only writes the file.
+/// Folder list straight from disk: the Media library dialog may have been
+/// opened by a second process (`--settings` while the tray instance is
+/// running), and that process only writes the file.
 async fn current_folders(state: &State) -> Vec<String> {
     if let Some(cfg) = ConfigManager::read_from_disk() {
         return cfg.media_folders;

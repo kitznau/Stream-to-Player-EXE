@@ -86,7 +86,8 @@ impl ProxyState {
             session_headers: HashMap::new(),
             selected_variant: None,
             master_text: None,
-            keep_alive: false,
+            // Playback keep-alive is always on.
+            keep_alive: true,
             keep_alive_gen: 0,
             bytes_sent: 0,
             requests: 0,
@@ -823,11 +824,10 @@ async fn handle_request(
             if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 let url = json.get("url").and_then(|v| v.as_str()).unwrap_or_default();
                 let headers = json.get("headers").cloned();
-                let keep_alive = json
-                    .get("keepAlive")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                
+                // Keep-alive playback is always on; ignore any older caller
+                // that still sends `keepAlive: false`.
+                let keep_alive = true;
+
                 let headers_map = headers.and_then(|h| {
                     if let serde_json::Value::Object(obj) = h {
                         let mut map = HashMap::new();

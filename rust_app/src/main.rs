@@ -18,7 +18,7 @@ mod logging;
 mod mediaserver;
 mod mkv_remux;
 mod native_host;
-mod settings;
+mod media_library;
 mod status;
 mod subtitles;
 mod tray;
@@ -140,7 +140,7 @@ async fn auto_cast_local_file(
     // Check if DLNA is configured
     if target.is_empty() {
         logging::log_line("cast: no TV configured");
-        eprintln!("[{}] No TV configured. Use 'Find TV' in Settings.", APP_NAME);
+        eprintln!("[{}] No TV configured. Pick a TV from the tray menu.", APP_NAME);
         return Ok(());
     }
 
@@ -148,7 +148,7 @@ async fn auto_cast_local_file(
     let lan_ip = &cfg.computer_ip;
     if lan_ip.is_empty() || lan_ip == "127.0.0.1" || lan_ip.eq_ignore_ascii_case("localhost") {
         logging::log_line("cast: no valid LAN IP configured");
-        eprintln!("[{}] No valid LAN IP configured. Set Computer IP in Settings.", APP_NAME);
+        eprintln!("[{}] No valid LAN IP configured in config.json.", APP_NAME);
         return Ok(());
     }
 
@@ -207,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     logging::install_crash_handlers();
 
     // Must run before the tray window exists so the process is DPI-aware.
-    settings::init_dpi_awareness();
+    media_library::init_dpi_awareness();
 
     let cfg_mgr = ConfigManager::load();
     let is_native_pipe = is_stdin_pipe();
@@ -312,12 +312,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         std::future::pending::<()>().await;
     }
 
-    // `stream-to-player.exe --settings` opens the configuration window directly
+    // `stream-to-player.exe --settings` opens the Media library dialog directly
     // (handy from a shortcut, and it does not start the background services).
     if std::env::args().any(|a| a.eq_ignore_ascii_case("--settings")) {
-        // Run on a plain thread: the settings code drives its own small runtime,
+        // Run on a plain thread: the dialog code drives its own small runtime,
         // which is not allowed inside the async main runtime.
-        let handle = std::thread::spawn(move || settings::run_settings_window(cfg_mgr));
+        let handle = std::thread::spawn(move || media_library::run_media_library_window(cfg_mgr));
         let _ = handle.join();
         return Ok(());
     }
@@ -408,7 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cfg_mgr.clone(),
         );
 
-        println!("[{}] Ready — use the tray icon to open Settings or Quit.", APP_NAME);
+        println!("[{}] Ready — use the tray icon for the media library or Quit.", APP_NAME);
         std::future::pending::<()>().await;
     }
 
