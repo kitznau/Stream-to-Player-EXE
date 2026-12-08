@@ -346,7 +346,7 @@ async fn handle(
             "/ConnectionManager.xml" => xml_response(SCPD_CONNECTION_MANAGER),
             "/icon-48.png" => image_response(ICON_48),
             "/icon-120.png" => image_response(ICON_120),
-            "/media" | "/media/" => text_response(StatusCode::OK, "Stream to Player media server"),
+            "/media" | "/media/" => text_response(StatusCode::OK, "STP Media Server"),
             p if p.starts_with("/media/") => {
                 let id = percent_decode(&p["/media/".len()..]);
                 let range = header_value(&req, "range");
@@ -432,10 +432,10 @@ fn device_desc(uuid: &str, base_url: &str) -> String {
  <specVersion><major>1</major><minor>0</minor></specVersion>
  <device>
   <deviceType>{DEVICE_TYPE}</deviceType>
-  <friendlyName>Stream to Player</friendlyName>
+  <friendlyName>STP Media Server</friendlyName>
   <manufacturer>Stream to Player</manufacturer>
   <modelDescription>Shares local video and audio folders over DLNA</modelDescription>
-  <modelName>Stream to Player</modelName>
+  <modelName>STP Media Server</modelName>
   <modelNumber>{version}</modelNumber>
   <serialNumber>1</serialNumber>
   <UDN>uuid:{uuid}</UDN>
@@ -826,7 +826,7 @@ async fn build_index(folders: Vec<String>) -> Arc<Index> {
         let root = Arc::new(Node {
             id: "0".into(),
             parent: String::new(),
-            title: "Stream to Player".into(),
+            title: "STP Media Server".into(),
             path: PathBuf::new(),
             container: true,
             children,

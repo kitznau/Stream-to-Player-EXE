@@ -11,7 +11,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub const WM_TRAY_ICON: u32 = 0x8000 + 1; // WM_APP + 1
@@ -31,6 +31,7 @@ const ID_TRAY_TV_MAX: usize = 12;
 
 const MF_CHECKED: u32 = 0x00000008;
 const MF_OWNERDRAW: u32 = 0x00000100;
+const WM_INITMENUPOPUP: u32 = 0x0117;
 const MF_POPUP: u32 = 0x00000010;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -215,6 +216,10 @@ struct TvTarget {
 
 /// Targets behind the dynamic "Switch TV" rows of the currently open menu.
 static TV_TARGETS: LazyLock<Mutex<Vec<TvTarget>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// Submenu owned by the "Cast target" row while the menu is open; `WM_INITMENUPOPUP`
+/// uses it to start a discovery sweep when the row is clicked.
+static TV_SUBMENU: AtomicIsize = AtomicIsize::new(0);
+static TV_RESCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct MSG {
@@ -1270,6 +1275,7 @@ unsafe fn build_tray_menu() -> (isize, isize, isize) {
     SetMenuInfo(h_menu, &info);
 
     let mut tv_submenu: isize = 0;
+    TV_SUBMENU.store(0, Ordering::SeqCst);
 
     for (index, row) in rows.iter().enumerate() {
         let mut flags = MF_OWNERDRAW;
@@ -1319,6 +1325,7 @@ unsafe fn build_tray_menu() -> (isize, isize, isize) {
                         tv_submenu as usize,
                         (index + 1) as *const u16,
                     );
+                    TV_SUBMENU.store(tv_submenu, Ordering::SeqCst);
                     continue;
                 }
             }
@@ -1352,11 +1359,48 @@ unsafe fn show_tray_menu(hwnd: isize) {
     if tv_submenu != 0 {
         DestroyMenu(tv_submenu);
     }
+    TV_SUBMENU.store(0, Ordering::SeqCst);
     if background != 0 {
         DeleteObject(background);
     }
     MENU_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     destroy_menu_fonts();
+}
+
+/// Runs a full SSDP sweep in the background.
+///
+/// A click on "Cast target" is the manual refresh: it rewrites the cached TV
+/// list, so the next time the menu opens the submenu reflects what is actually
+/// on the LAN. A cast in progress is not touched.
+fn request_tv_rescan() {
+    if TV_RESCAN_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Some(cfg_mgr) = CONFIG.get().cloned() else {
+        TV_RESCAN_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    };
+    std::thread::spawn(move || {
+        crate::logging::log_line("tray: forced TV rescan");
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => match rt.block_on(crate::dlna::discover_all_dlna(&cfg_mgr)) {
+                Ok(devices) => crate::logging::log_line(&format!(
+                    "tray: forced TV rescan found {} device(s)",
+                    devices.len()
+                )),
+                Err(e) => crate::logging::log_line(&format!(
+                    "tray: forced TV rescan failed: {e}"
+                )),
+            },
+            Err(e) => crate::logging::log_line(&format!(
+                "tray: forced TV rescan runtime failed: {e}"
+            )),
+        }
+        TV_RESCAN_RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Persists a newly selected TV and, when a cast is live, moves it there.
@@ -1609,6 +1653,16 @@ unsafe extern "system" fn tray_window_proc(
             }
             1
         }
+        WM_INITMENUPOPUP => {
+            // Opening the Cast target submenu is the multi-TV form of the
+            // manual refresh; keep it in the background so the menu stays
+            // responsive.
+            let submenu = TV_SUBMENU.load(Ordering::SeqCst);
+            if submenu != 0 && w_param as isize == submenu {
+                request_tv_rescan();
+            }
+            0
+        }
         WM_COMMAND => {
             let cmd_id = w_param & 0xFFFF;
             if cmd_id == ID_TRAY_DLNA {
@@ -1625,7 +1679,10 @@ unsafe extern "system" fn tray_window_proc(
                     mark_firefox_registered();
                 }
             } else if cmd_id == ID_TRAY_TV {
-                // The TV row owns a submenu; a plain click just opens it.
+                // With one TV there is no submenu, so the click lands here:
+                // force a fresh SSDP sweep. With two or more TVs the submenu
+                // opens instead and WM_INITMENUPOPUP runs the same sweep.
+                request_tv_rescan();
             } else if (ID_TRAY_TV_BASE..ID_TRAY_TV_BASE + ID_TRAY_TV_MAX).contains(&cmd_id) {
                 switch_tv(cmd_id);
             } else if cmd_id == ID_TRAY_QUIT {
