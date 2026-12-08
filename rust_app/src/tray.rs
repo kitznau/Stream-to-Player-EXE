@@ -760,11 +760,10 @@ unsafe fn draw_menu_status(hdc: isize, rect: &RECT, row: &MenuRow) {
 /// Vertical centre of the glyphs drawn by a single-line `DT_VCENTER` call.
 ///
 /// `DrawText` centres the whole line box (ascent plus descent) in the
-/// rectangle, so the visible glyphs sit a pixel below the geometric centre.
-/// Icons are placed on this line so they sit level with the label instead of
-/// floating above it.
+/// rectangle; the capital letters' optical centre is the row centre itself.
+/// Icons are placed there so they sit on the same line as the label.
 fn text_mid(rect: &RECT) -> i32 {
-    rect.top + (rect.bottom - rect.top) / 2 + scale(1)
+    rect.top + (rect.bottom - rect.top) / 2
 }
 
 /// Draws a status row, nudging only the text by `text_dy`.
@@ -831,10 +830,16 @@ unsafe fn draw_menu_tv_target(hdc: isize, rect: &RECT, row: &MenuRow, selected: 
     }
 
     // Same layout as the other status rows: label on the left, the active TV
-    // name right aligned against the menu's inner edge. The text is lifted a
-    // couple of pixels so it lines up with the system-drawn submenu arrow,
-    // which is centred on the item rectangle.
-    draw_menu_status_shifted(hdc, rect, row, -scale(2));
+    // name right aligned against the menu's inner edge. Only when the submenu
+    // arrow is actually shown (two or more TVs) is the text lifted a couple of
+    // pixels so it lines up with the system-drawn arrow, which is centred on
+    // the item rectangle.
+    let has_submenu = TV_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        >= 2;
+    draw_menu_status_shifted(hdc, rect, row, if has_submenu { -scale(2) } else { 0 });
 }
 
 unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
