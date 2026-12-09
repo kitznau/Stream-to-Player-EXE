@@ -822,16 +822,6 @@ unsafe fn draw_menu_status_shifted(hdc: isize, rect: &RECT, row: &MenuRow, text_
 }
 
 unsafe fn draw_menu_tv_target(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
-    if selected {
-        let (l, t, r, b) = (
-            rect.left + scale(6),
-            rect.top + scale(2),
-            rect.right - scale(6),
-            rect.bottom - scale(2),
-        );
-        round_rect_fill(hdc, l, t, r, b, scale(7), C_ACCENT_SOFT);
-    }
-
     // Same layout as the other status rows: label on the left, the active TV
     // name right aligned against the menu's inner edge. Only when the submenu
     // arrow is actually shown (two or more TVs) is the text lifted a couple of
@@ -842,7 +832,26 @@ unsafe fn draw_menu_tv_target(hdc: isize, rect: &RECT, row: &MenuRow, selected: 
         .unwrap_or_else(|e| e.into_inner())
         .len()
         >= 2;
-    draw_menu_status_shifted(hdc, rect, row, if has_submenu { -scale(2) } else { 0 });
+    let text_dy = if has_submenu { -scale(2) } else { 0 };
+
+    if selected {
+        // Centre the wash on the glyphs, not on the raw item rectangle.
+        // `DrawText` centres the whole line box, but the capitals sit about
+        // one logical pixel above that centre, so the pill is nudged by
+        // `text_dy` plus that offset (i.e. half the nudge) to look centred at
+        // 100 % and at 150-200 %, where the text itself is lifted to line up
+        // with the submenu arrow.
+        let pill_dy = if has_submenu { -scale(1) } else { 0 };
+        let (l, t, r, b) = (
+            rect.left + scale(6),
+            rect.top + scale(2) + pill_dy,
+            rect.right - scale(6),
+            rect.bottom - scale(2) + pill_dy,
+        );
+        round_rect_fill(hdc, l, t, r, b, scale(7), C_ACCENT_SOFT);
+    }
+
+    draw_menu_status_shifted(hdc, rect, row, text_dy);
 }
 
 unsafe fn draw_menu_action(hdc: isize, rect: &RECT, row: &MenuRow, selected: bool) {
