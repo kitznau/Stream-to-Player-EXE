@@ -120,6 +120,9 @@ const SW_RESTORE: i32 = 9;
 const SW_HIDE: i32 = 0;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
+const SM_CXICON: i32 = 11;
+const SM_CXSMICON: i32 = 49;
+const IMAGE_ICON: u32 = 1;
 const TRANSPARENT: i32 = 1;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
@@ -332,6 +335,14 @@ extern "system" {
     fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
     fn EnableWindow(hWnd: isize, bEnable: i32) -> i32;
     fn DestroyIcon(hIcon: isize) -> i32;
+    fn LoadImageW(
+        hInst: isize,
+        name: *const u16,
+        uType: u32,
+        cx: i32,
+        cy: i32,
+        fuLoad: u32,
+    ) -> isize;
     fn SetTimer(
         hWnd: isize,
         nIDEvent: usize,
@@ -388,18 +399,6 @@ extern "system" {
     fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *const u8;
     fn SHGetPathFromIDListW(pidl: *const u8, buffer: *mut u16) -> i32;
     fn CoTaskMemFree(ptr: *const u8);
-}
-
-#[link(name = "shell32")]
-extern "system" {
-    /// Extracts the icon embedded in the EXE by `build.rs` (via `winres`).
-    fn ExtractIconExW(
-        szFileName: *const u16,
-        nIconIndex: i32,
-        phiconLarge: *mut isize,
-        phiconSmall: *mut isize,
-        nIcons: u32,
-    ) -> u32;
 }
 
 #[link(name = "dwmapi")]
@@ -472,18 +471,24 @@ fn media_server_running() -> bool {
 /// Gives the window the taskbar/alt-tab icon and a caption that matches the
 /// light card palette instead of the default system chrome.
 unsafe fn apply_window_chrome(hwnd: isize) {
-    if let Ok(exe) = std::env::current_exe() {
-        let path = to_wide(&exe.to_string_lossy());
-        let mut large = 0isize;
-        let mut small = 0isize;
-        if ExtractIconExW(path.as_ptr(), 0, &mut large, &mut small, 1) > 0 {
-            if large != 0 {
-                SendMessageW(hwnd, WM_SETICON, ICON_BIG, large);
-                WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).push(large);
+    // `LoadImage` is asked for the exact caption sizes, so it picks (or
+    // resamples to) the right frame of the multi-size ICO at any DPI.
+    // `ExtractIconEx` would return the fixed 32 and 16 px pair and let GDI
+    // stretch the wrong frame, which made the small icon look squashed.
+    let module = GetModuleHandleW(std::ptr::null());
+    if module != 0 {
+        for (metric, icon_type) in [(SM_CXICON, ICON_BIG), (SM_CXSMICON, ICON_SMALL)] {
+            let size = GetSystemMetrics(metric);
+            if size <= 0 {
+                continue;
             }
-            if small != 0 {
-                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
-                WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner()).push(small);
+            let icon = LoadImageW(module, 1 as *const u16, IMAGE_ICON, size, size, 0);
+            if icon != 0 {
+                SendMessageW(hwnd, WM_SETICON, icon_type, icon);
+                WINDOW_ICONS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(icon);
             }
         }
     }
