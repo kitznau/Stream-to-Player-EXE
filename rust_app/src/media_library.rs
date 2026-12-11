@@ -29,6 +29,7 @@ use std::future::Future;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -92,7 +93,8 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_COMMAND: u32 = 0x0111;
-const WM_TIMER: u32 = 0x0113;
+/// Posted by the background server-state watcher: wParam 1 = online.
+const WM_APP_SERVER_STATE: u32 = 0x8000 + 1;
 const WM_DRAWITEM: u32 = 0x002B;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETFONT: u32 = 0x0031;
@@ -343,12 +345,8 @@ extern "system" {
         cy: i32,
         fuLoad: u32,
     ) -> isize;
-    fn SetTimer(
-        hWnd: isize,
-        nIDEvent: usize,
-        uElapse: u32,
-        lpTimerFunc: Option<unsafe extern "system" fn(isize, u32, usize, u32)>,
-    ) -> usize;
+    fn IsWindow(hWnd: isize) -> i32;
+    fn PostMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> i32;
     fn SetWindowPos(
         hWnd: isize,
         hWndInsertAfter: isize,
@@ -456,15 +454,22 @@ unsafe fn to_wide_null(s: &str) -> Vec<u16> {
 ///
 /// The Media library dialog can run in its own short-lived process, so it
 /// cannot read the server state directly; a loopback connect is a cheap,
-/// truthful probe. Closed loopback ports fail immediately, so the 80 ms budget
-/// is only paid on the port that is actually listening.
+/// truthful probe. The probe runs on a helper thread, so the generous timeout
+/// only guards against a loaded machine reporting a false "offline" and never
+/// stalls painting.
 fn media_server_running() -> bool {
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
+
+    // In the tray process the server state is authoritative and instant, so
+    // skip the network probe entirely. The `--settings` helper process has no
+    // server of its own and falls back to the loopback probe below.
+    if crate::mediaserver::is_running() {
+        return true;
+    }
 
     MEDIA_PORTS.clone().any(|port| {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+        TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
     })
 }
 
@@ -1174,8 +1179,31 @@ unsafe fn run_window(cfg: crate::config::AppConfig) {
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     SetForegroundWindow(hwnd);
-    // Keep the "Server running/offline" line honest while the window is open.
-    SetTimer(hwnd, 1, 3000, None);
+
+    // Keep the "Server online/offline" pill honest while the window is open.
+    // A loopback connect on the UI thread can miss its deadline while the
+    // machine is busy and paint a false "offline", so the probe runs on a
+    // helper thread and reports back through WM_APP_SERVER_STATE.
+    {
+        let watch_hwnd = hwnd;
+        std::thread::spawn(move || {
+            while WINDOW_OPEN.load(Ordering::SeqCst) && unsafe { IsWindow(watch_hwnd) } != 0 {
+                let online = media_server_running();
+                unsafe {
+                    PostMessageW(watch_hwnd, WM_APP_SERVER_STATE, online as usize, 0);
+                }
+                // Poll roughly every two seconds, but stop promptly on close.
+                for _ in 0..20 {
+                    if !WINDOW_OPEN.load(Ordering::SeqCst)
+                        || unsafe { IsWindow(watch_hwnd) } == 0
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+    }
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -1325,13 +1353,11 @@ unsafe extern "system" fn media_library_window_proc(
             }
             0
         }
-        WM_TIMER => {
-            if w_param == 1 {
-                let online = media_server_running();
-                let was = MEDIA_SERVER_ONLINE.swap(online, Ordering::SeqCst);
-                if was != online {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
+        WM_APP_SERVER_STATE => {
+            let online = w_param != 0;
+            let was = MEDIA_SERVER_ONLINE.swap(online, Ordering::SeqCst);
+            if was != online {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
